@@ -45,7 +45,7 @@ jobs:
           targets: wasm32-unknown-unknown
           components: rust-src
 
-      - uses: actions/cache@v5.1.0
+      - uses: actions/cache@v6.1.0
         with:
           path: |
             ~/.cargo/registry
