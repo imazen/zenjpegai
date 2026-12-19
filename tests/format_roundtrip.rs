@@ -4,6 +4,7 @@
 //! reference tests use). Each case encodes at a fixed model/operating point and
 //! decodes back, asserting the output format matches the source's
 //! (`to_format_` / `to_source_format_par` coded→source on the decode side).
+#![cfg(feature = "reference-tests")]
 
 mod common;
 

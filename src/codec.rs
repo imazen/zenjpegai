@@ -42,8 +42,8 @@
 //! Only RGB output is exposed here ([`crate::Decoder::decode_with`], not
 //! [`crate::Decoder::decode_picture_with`]): a stream that decodes to YUV planes surfaces as
 //! [`crate::error::Error::Unsupported`], same as the plain API. Bit depths 1..=8 map to
-//! [`zenpixels::PixelDescriptor::RGB8_SRGB`] (narrowed losslessly, values already `<= 255`);
-//! 9..=16 map to [`zenpixels::PixelDescriptor::RGB16_SRGB`] with the sample's native bit depth
+//! [`zenpixels::PixelFormat::RGB8_SRGB`] (narrowed losslessly, values already `<= 255`);
+//! 9..=16 map to [`zenpixels::PixelFormat::RGB16_SRGB`] with the sample's native bit depth
 //! left as-is in the low bits of each `u16` (not rescaled to fill 16 bits) — the same convention
 //! PNG/TIFF use for sub-16-bit-in-u16 samples. [`zenpixels::Cicp`] is forwarded from the stream's
 //! `RDI` when present, with `matrix_coefficients` forced to 0 (Identity/RGB): the output here is
@@ -54,10 +54,10 @@
 //! [`JpegAiEncoderConfig`] carries the [`ModelSource`], the [`EncodeParams`] every job encodes
 //! with, and [`EncodeLimits`] baked into the shared [`crate::Encoder`] — the encode-side
 //! mirror of [`JpegAiDecoderConfig`], including the `Default` wired to [`NoModelSource`] (a
-//! default config can estimate but cannot encode). [`EncoderConfig::with_generic_quality`]
-//! maps `q` to a `q / 100` bits-per-pixel target — the units the reference CLI's
-//! `--set_target_bpp` uses — and selects [`crate::Encoder::encode_to_bpp`] (the rate matcher;
-//! `EncodeParams::model_id` / `beta_displacement_log` then become its outputs).
+//! default config can estimate but cannot encode). [`EncoderConfig::with_fidelity`] with
+//! [`Fidelity::codec_quality`] maps `q` to a `q / 100` bits-per-pixel target — the units the
+//! reference CLI's `--set_target_bpp` uses — and selects [`crate::Encoder::encode_to_bpp`] (the
+//! rate matcher; `EncodeParams::model_id` / `beta_displacement_log` then become its outputs).
 //!
 //! Per-job [`EncodeJob::with_limits`] is enforced the same way as on the decode side: an
 //! independent check layered in front of the shared encoder (which still applies its baked-in
@@ -68,9 +68,7 @@
 //! `RDI` substream this encoder writes is the reference's default (no CICP), so a descriptor
 //! claiming any other colour space — or narrow range — is refused with
 //! [`UnsupportedOperation::PixelFormat`] rather than silently mislabelled; forwarding a
-//! descriptor's CICP into `RDI` is a possible extension. RGBA8 reaches
-//! [`encode_srgba8`](zencodec::encode::Encoder::encode_srgba8) only when its alpha is declared
-//! padding (`make_opaque`); the format has no alpha channel. Metadata is dropped, not embedded
+//! descriptor's CICP into `RDI` is a possible extension. Metadata is dropped, not embedded
 //! (the capabilities declare no ICC/EXIF/XMP carrier), and row-level, pull and animation encode
 //! are rejected: the analysis transform needs the whole picture and the format has no
 //! animation.
@@ -82,17 +80,25 @@ use alloc::string::String;
 use alloc::sync::Arc;
 
 use whereat::{At, ErrorAtExt};
+use zencodec::advanced::{ImageFormatDefinition, Unsupported};
 use zencodec::decode::{
-    Decode, DecodeCapabilities, DecodeJob, DecodeOutput, DecodeRowSink, DecoderConfig, OutputInfo,
+    Decode, DecodeCapabilities, DecodeJob, DecodeOutput, DecoderConfig, OutputInfo, SinkError,
 };
-use zencodec::encode::{EncodeCapabilities, EncodeJob, EncodeOutput, EncoderConfig};
+use zencodec::encode::{
+    EncodeCapabilities, EncodeDeclaration, EncodeJob, EncodeOutput, EncoderConfig, Fidelity,
+    LossyTarget,
+};
+use zencodec::errors::{
+    CategorizedError, CodecError, CodecIoKind, ErrorCategory, ImageError, InternalKind,
+    InvalidKind, LimitKind, RequestError, ResourceError, UnsupportedImageKind,
+    UnsupportedOperation,
+};
 use zencodec::estimate::{ComputeEnvironment, ImageCharacteristics, ResourceEstimate};
-use zencodec::{
-    CategorizedError, CodecError, ErrorCategory, ImageError, ImageFormat, ImageFormatDefinition,
-    ImageInfo, InvalidKind, LimitKind, Metadata, RequestError, ResourceError, ResourceLimits,
-    Unsupported, UnsupportedImageKind, UnsupportedOperation,
+use zencodec::{ImageFormat, ImageInfo, Metadata, ResourceLimits};
+use zenpixels::{
+    Cicp, ColorSpace, PixelBuf, PixelFormat, PixelView, Primaries, SampleLayout, SignalRange,
+    Transfer,
 };
-use zenpixels::{Cicp, PixelBuffer, PixelDescriptor, PixelSlice};
 
 use crate::decoder::Headers;
 use crate::error::Error;
@@ -251,8 +257,7 @@ impl ModelSource for Arc<dyn ModelSource + Send + Sync> {
 
 /// Pixel formats [`JpegAiDecoder`] can produce: RGB only (see the module docs — YUV picture
 /// output is not exposed through this bridge).
-static DECODE_DESCRIPTORS: &[PixelDescriptor] =
-    &[PixelDescriptor::RGB8_SRGB, PixelDescriptor::RGB16_SRGB];
+static DECODE_FORMATS: &[PixelFormat] = &[PixelFormat::RGB8_SRGB, PixelFormat::RGB16_SRGB];
 
 static JPEGAI_DECODE_CAPS: DecodeCapabilities = DecodeCapabilities::new()
     .with_cheap_probe(true)
@@ -333,8 +338,8 @@ impl DecoderConfig for JpegAiDecoderConfig {
         &FORMATS
     }
 
-    fn supported_descriptors() -> &'static [PixelDescriptor] {
-        DECODE_DESCRIPTORS
+    fn supported_pixel_formats() -> &'static [PixelFormat] {
+        DECODE_FORMATS
     }
 
     fn capabilities() -> &'static DecodeCapabilities {
@@ -368,7 +373,9 @@ impl DecoderConfig for JpegAiDecoderConfig {
             ThreadingInformation::SERIAL
         };
         ResourceEstimate::new(live, time_ms)
-            .with_peak_max(live.saturating_add(self.limits.max_memory_bytes.unwrap_or(0)))
+            .with_peak_memory_bytes_max(
+                live.saturating_add(self.limits.max_memory_bytes.unwrap_or(0)),
+            )
             .with_threading(threading)
             .at_cores(compute.cores())
     }
@@ -397,7 +404,7 @@ pub struct JpegAiDecodeJob {
     /// A per-job override from [`DecodeJob::with_limits`]: enforced as an independent
     /// header/input check layered in front of `decoder` (see the module docs).
     job_limits: Option<Limits>,
-    stop: Option<zencodec::StopToken>,
+    stop: Option<zencodec::SharedPulse>,
 }
 
 impl JpegAiDecodeJob {
@@ -424,13 +431,8 @@ impl<'a> DecodeJob<'a> for JpegAiDecodeJob {
     type StreamDec = Unsupported<At<CodecError>>;
     type AnimationFrameDec = Unsupported<At<CodecError>>;
 
-    fn with_stop(mut self, stop: zencodec::StopToken) -> Self {
-        self.stop = Some(stop);
-        self
-    }
-
     fn with_pulse(mut self, pulse: zencodec::SharedPulse) -> Self {
-        self.stop = Some(zencodec::StopToken::new(pulse));
+        self.stop = Some(pulse);
         self
     }
 
@@ -460,34 +462,27 @@ impl<'a> DecodeJob<'a> for JpegAiDecodeJob {
 
     fn output_info(&self, data: &[u8]) -> core::result::Result<OutputInfo, Self::Error> {
         let info = self.probe(data)?;
-        let descriptor = if info.source_color.bit_depth.unwrap_or(8) > 8 {
-            PixelDescriptor::RGB16_SRGB
+        let format = if info.source_color.bit_depth.unwrap_or(8) > 8 {
+            PixelFormat::RGB16_SRGB
         } else {
-            PixelDescriptor::RGB8_SRGB
+            PixelFormat::RGB8_SRGB
         };
-        Ok(OutputInfo::full_decode(info.width, info.height, descriptor))
+        Ok(OutputInfo::full_decode(info.width, info.height, format))
     }
 
-    fn push_decoder(
-        self,
-        data: Cow<'a, [u8]>,
-        sink: &mut dyn DecodeRowSink,
-        preferred: &[PixelDescriptor],
-    ) -> core::result::Result<OutputInfo, Self::Error> {
-        zencodec::helpers::copy_decode_to_sink(self, data, sink, preferred, |e| {
-            CodecError::from_parts(
-                Some("zenjpegai"),
-                ErrorCategory::Io(zencodec::CodecIoKind::opaque()),
-                e,
-            )
-            .start_at()
-        })
+    fn wrap_sink_error(err: SinkError) -> Self::Error {
+        CodecError::from_parts(
+            Some("zenjpegai"),
+            ErrorCategory::Io(CodecIoKind::opaque()),
+            err,
+        )
+        .start_at()
     }
 
     fn decoder(
         self,
         data: Cow<'a, [u8]>,
-        _preferred: &[PixelDescriptor],
+        _preferred: &[PixelFormat],
     ) -> core::result::Result<Self::Dec, Self::Error> {
         self.effective_limits()
             .check_input(data.len())
@@ -503,7 +498,7 @@ impl<'a> DecodeJob<'a> for JpegAiDecodeJob {
     fn streaming_decoder(
         self,
         _data: Cow<'a, [u8]>,
-        _preferred: &[PixelDescriptor],
+        _preferred: &[PixelFormat],
     ) -> core::result::Result<Self::StreamDec, Self::Error> {
         Err(unsupported_operation(UnsupportedOperation::RowLevelDecode))
     }
@@ -511,7 +506,7 @@ impl<'a> DecodeJob<'a> for JpegAiDecodeJob {
     fn animation_frame_decoder(
         self,
         _data: Cow<'a, [u8]>,
-        _preferred: &[PixelDescriptor],
+        _preferred: &[PixelFormat],
     ) -> core::result::Result<Self::AnimationFrameDec, Self::Error> {
         Err(unsupported_operation(UnsupportedOperation::AnimationDecode))
     }
@@ -534,7 +529,7 @@ pub struct JpegAiDecoder<'a> {
     data: Cow<'a, [u8]>,
     decoder: Arc<Decoder>,
     operating_point: Option<OperatingPoint>,
-    stop: Option<zencodec::StopToken>,
+    stop: Option<zencodec::SharedPulse>,
 }
 
 impl Decode for JpegAiDecoder<'_> {
@@ -572,27 +567,26 @@ impl Decode for JpegAiDecoder<'_> {
             ));
         }
 
-        let (descriptor, bytes) = if bit_depth <= 8 {
+        let (format, bytes) = if bit_depth <= 8 {
             let bytes: alloc::vec::Vec<u8> = picture.data.iter().map(|&s| s as u8).collect();
-            (PixelDescriptor::RGB8_SRGB, bytes)
+            (PixelFormat::RGB8_SRGB, bytes)
         } else {
             let mut bytes = alloc::vec::Vec::with_capacity(picture.data.len() * 2);
             for s in &picture.data {
                 bytes.extend_from_slice(&s.to_ne_bytes());
             }
-            (PixelDescriptor::RGB16_SRGB, bytes)
+            (PixelFormat::RGB16_SRGB, bytes)
         };
-        let pixel_buffer =
-            PixelBuffer::from_vec(bytes, width, height, descriptor).map_err(|e| {
-                let boxed: alloc::boxed::Box<dyn core::error::Error + Send + Sync> =
-                    alloc::boxed::Box::new(e);
-                CodecError::from_parts(
-                    Some("zenjpegai"),
-                    ErrorCategory::Internal(zencodec::InternalKind::Bug),
-                    boxed,
-                )
-                .start_at()
-            })?;
+        let pixel_buffer = PixelBuf::from_bytes(bytes, width, height, format).map_err(|e| {
+            let boxed: alloc::boxed::Box<dyn core::error::Error + Send + Sync> =
+                alloc::boxed::Box::new(e);
+            CodecError::from_parts(
+                Some("zenjpegai"),
+                ErrorCategory::Internal(InternalKind::Bug),
+                boxed,
+            )
+            .start_at()
+        })?;
 
         Ok(DecodeOutput::new(pixel_buffer, info))
     }
@@ -620,8 +614,7 @@ fn headers_to_info(headers: &Headers) -> ImageInfo {
 /// Pixel formats [`JpegAiEncoder`] accepts natively: interleaved RGB at 8 or 16 bits per
 /// sample, full range, sRGB-tagged or untagged (see the module docs for why other colour
 /// tagging is refused).
-static ENCODE_DESCRIPTORS: &[PixelDescriptor] =
-    &[PixelDescriptor::RGB8_SRGB, PixelDescriptor::RGB16_SRGB];
+static ENCODE_FORMATS: &[PixelFormat] = &[PixelFormat::RGB8_SRGB, PixelFormat::RGB16_SRGB];
 
 static JPEGAI_ENCODE_CAPS: EncodeCapabilities = EncodeCapabilities::new()
     .with_stop(true)
@@ -640,7 +633,7 @@ pub struct JpegAiEncoderConfig {
     encoder: Arc<Encoder>,
     params: EncodeParams,
     /// `Some` = rate-match to this bits-per-pixel target ([`Encoder::encode_to_bpp`]); set by
-    /// [`EncoderConfig::with_generic_quality`] or [`Self::target_bpp`].
+    /// [`EncoderConfig::with_fidelity`] or [`Self::target_bpp`].
     target_bpp: Option<f64>,
     /// Baked into `encoder` (so the shared model cache can be kept); kept here too so jobs
     /// can report the config's own bounds next to a per-job override.
@@ -722,26 +715,29 @@ impl EncoderConfig for JpegAiEncoderConfig {
         jpegai_format()
     }
 
-    fn supported_descriptors() -> &'static [PixelDescriptor] {
-        ENCODE_DESCRIPTORS
+    fn supported_pixel_formats() -> &'static [PixelFormat] {
+        ENCODE_FORMATS
     }
 
     fn capabilities() -> &'static EncodeCapabilities {
         &JPEGAI_ENCODE_CAPS
     }
 
-    /// JPEG AI's quality dial is bitrate: `q` maps to a `q / 100` bits-per-pixel target — the
-    /// units the reference CLI's `--set_target_bpp` uses — and the encode then runs the rate
-    /// matcher (an order of magnitude slower than a fixed-model encode; it re-codes ~13
-    /// trials). `q` outside `0..=100` clamps; `q <= 0` is refused at encode time (a target
-    /// rate must be positive).
-    fn with_generic_quality(mut self, quality: f32) -> Self {
-        self.target_bpp = Some(f64::from(quality.clamp(0.0, 100.0)) / 100.0);
+    /// JPEG AI's quality dial is bitrate: [`Fidelity::codec_quality`] maps `q` to a `q / 100`
+    /// bits-per-pixel target — the units the reference CLI's `--set_target_bpp` uses — and the
+    /// encode then runs the rate matcher (an order of magnitude slower than a fixed-model encode;
+    /// it re-codes ~13 trials). `q` outside `0..=100` clamps; `q <= 0` is refused at encode time
+    /// (a target rate must be positive).
+    fn with_fidelity(mut self, fidelity: Fidelity) -> Self {
+        if let Fidelity::Lossy(LossyTarget::CodecSpecificQuality(quality)) = fidelity {
+            self.target_bpp = Some(f64::from(quality.clamp(0.0, 100.0)) / 100.0);
+        }
         self
     }
 
-    fn generic_quality(&self) -> Option<f32> {
-        self.target_bpp.map(|b| (b * 100.0) as f32)
+    fn resolved_target_fidelity(&self) -> Option<Fidelity> {
+        self.target_bpp
+            .map(|b| Fidelity::codec_quality((b * 100.0) as f32))
     }
 
     /// Calibrated heap estimate via [`estimate_encode_memory`] (E8); wall time from
@@ -775,7 +771,7 @@ impl EncoderConfig for JpegAiEncoderConfig {
             ThreadingInformation::SERIAL
         };
         ResourceEstimate::new(est.live_bytes, time_ms)
-            .with_peak_max(est.live_bytes.saturating_add(est.pool_bytes))
+            .with_peak_memory_bytes_max(est.live_bytes.saturating_add(est.pool_bytes))
             .with_threading(threading)
             .at_cores(compute.cores())
     }
@@ -807,7 +803,7 @@ pub struct JpegAiEncodeJob {
     /// layered in front of `encoder`, with `max_output_bytes` applied to the coded stream
     /// (see the module docs).
     job_limits: Option<ResourceLimits>,
-    stop: Option<zencodec::StopToken>,
+    stop: Option<zencodec::SharedPulse>,
 }
 
 fn encode_limits_from_resource_limits(l: &ResourceLimits) -> EncodeLimits {
@@ -822,15 +818,11 @@ fn encode_limits_from_resource_limits(l: &ResourceLimits) -> EncodeLimits {
 impl EncodeJob for JpegAiEncodeJob {
     type Error = At<CodecError>;
     type Enc = JpegAiEncoder;
-    type AnimationFrameEnc = ();
-
-    fn with_stop(mut self, stop: zencodec::StopToken) -> Self {
-        self.stop = Some(stop);
-        self
-    }
+    type RowEnc = Unsupported<At<CodecError>>;
+    type AnimationFrameEnc = Unsupported<At<CodecError>>;
 
     fn with_pulse(mut self, pulse: zencodec::SharedPulse) -> Self {
-        self.stop = Some(zencodec::StopToken::new(pulse));
+        self.stop = Some(pulse);
         self
     }
 
@@ -842,8 +834,7 @@ impl EncodeJob for JpegAiEncodeJob {
     /// The format this port writes carries no ICC/EXIF/XMP (the capabilities declare none),
     /// so metadata is dropped, not embedded — the "silently skips the rest" half of the
     /// trait's contract.
-    #[allow(deprecated)]
-    fn with_metadata(self, _meta: Metadata) -> Self {
+    fn with_unfiltered_metadata(self, _meta: Metadata) -> Self {
         self
     }
 
@@ -865,7 +856,16 @@ impl EncodeJob for JpegAiEncodeJob {
         })
     }
 
-    fn animation_frame_encoder(self) -> core::result::Result<(), At<CodecError>> {
+    fn row_encoder(
+        self,
+        _declaration: &EncodeDeclaration,
+    ) -> core::result::Result<Self::RowEnc, At<CodecError>> {
+        Err(unsupported_operation(UnsupportedOperation::RowLevelEncode))
+    }
+
+    fn animation_frame_encoder(
+        self,
+    ) -> core::result::Result<Self::AnimationFrameEnc, At<CodecError>> {
         Err(unsupported_operation(UnsupportedOperation::AnimationEncode))
     }
 }
@@ -887,7 +887,7 @@ pub struct JpegAiEncoder {
     limits: EncodeLimits,
     /// `max_output_bytes` from the job's [`ResourceLimits`], applied after coding.
     max_output_bytes: Option<u64>,
-    stop: Option<zencodec::StopToken>,
+    stop: Option<zencodec::SharedPulse>,
 }
 
 impl JpegAiEncoder {
@@ -941,38 +941,38 @@ impl JpegAiEncoder {
     }
 }
 
-/// A [`PixelSlice`] to the [`RgbImage`] [`Encoder::encode`] takes. Only the physical layout
+/// A [`PixelView`] to the [`RgbImage`] [`Encoder::encode`] takes. Only the physical layout
 /// is converted (u8 samples widen to u16; u16 rows are native-endian); the colour contract is
 /// in the module docs.
-fn slice_to_rgb(pixels: &PixelSlice<'_>) -> core::result::Result<RgbImage, At<CodecError>> {
-    use zenpixels::{ColorPrimaries, PixelFormat, SignalRange, TransferFunction};
-    let d = pixels.descriptor();
-    let depth = match d.pixel_format() {
-        PixelFormat::Rgb8 => 8,
-        PixelFormat::Rgb16 => 16,
+fn slice_to_rgb(pixels: &PixelView<'_>) -> core::result::Result<RgbImage, At<CodecError>> {
+    let f = pixels.format();
+    let depth = match f.layout() {
+        SampleLayout::RGB8 => 8,
+        SampleLayout::RGB16 => 16,
         _ => return Err(unsupported_operation(UnsupportedOperation::PixelFormat)),
     };
-    if d.signal_range != SignalRange::Full
-        || d.primaries != ColorPrimaries::Bt709
-        || !matches!(
-            d.transfer,
-            TransferFunction::Srgb | TransferFunction::Unknown
-        )
-    {
+    let color_ok = matches!(
+        f.color(),
+        ColorSpace::Rgb {
+            primaries: Primaries::Bt709,
+            transfer: Transfer::Srgb,
+            range: SignalRange::Full,
+            ..
+        } | ColorSpace::Untagged { .. }
+    );
+    if !color_ok {
         return Err(unsupported_operation(UnsupportedOperation::PixelFormat));
     }
-    let (w, h) = (pixels.width() as usize, pixels.rows() as usize);
+    let (w, h) = (pixels.width() as usize, pixels.height() as usize);
     let mut data = alloc::vec::Vec::with_capacity(w * h * 3);
     if depth == 8 {
-        for y in 0..pixels.rows() {
-            data.extend(pixels.row(y).iter().map(|&v| u16::from(v)));
+        for row in pixels.rows() {
+            data.extend(row.iter().map(|&v| u16::from(v)));
         }
     } else {
-        for y in 0..pixels.rows() {
+        for row in pixels.rows() {
             data.extend(
-                pixels
-                    .row(y)
-                    .as_chunks::<2>()
+                row.as_chunks::<2>()
                     .0
                     .iter()
                     .map(|c| u16::from_ne_bytes(*c)),
@@ -994,47 +994,8 @@ impl zencodec::encode::Encoder for JpegAiEncoder {
         unsupported_operation(op)
     }
 
-    fn encode(self, pixels: PixelSlice<'_>) -> core::result::Result<EncodeOutput, At<CodecError>> {
+    fn encode(self, pixels: PixelView<'_>) -> core::result::Result<EncodeOutput, At<CodecError>> {
         self.encode_rgb(slice_to_rgb(&pixels)?)
-    }
-
-    /// RGBA8 input is encodable only when its alpha is declared padding (`make_opaque`):
-    /// JPEG AI has no alpha channel, so meaningful alpha is refused.
-    fn encode_srgba8(
-        self,
-        data: &mut [u8],
-        make_opaque: bool,
-        width: u32,
-        height: u32,
-        stride_pixels: u32,
-    ) -> core::result::Result<EncodeOutput, At<CodecError>> {
-        if !make_opaque {
-            return Err(unsupported_operation(UnsupportedOperation::PixelFormat));
-        }
-        let (w, h, stride) = (width as usize, height as usize, stride_pixels as usize);
-        let needed = stride
-            .checked_mul(h)
-            .and_then(|n| n.checked_mul(4))
-            .expect("encode_srgba8: stride_pixels * height overflows");
-        assert!(
-            data.len() >= needed,
-            "encode_srgba8: data.len() < stride_pixels * height * 4"
-        );
-        let mut rgb = alloc::vec::Vec::with_capacity(w * h * 3);
-        for y in 0..h {
-            for px in data[y * stride * 4..y * stride * 4 + w * 4]
-                .as_chunks::<4>()
-                .0
-            {
-                rgb.extend(px[..3].iter().map(|&v| u16::from(v)));
-            }
-        }
-        self.encode_rgb(RgbImage {
-            width: w,
-            height: h,
-            bit_depth: 8,
-            data: rgb,
-        })
     }
 }
 
