@@ -439,14 +439,140 @@ impl<'a> Checkpoint<'a> {
 #[cfg(all(test, feature = "pth"))]
 mod tests {
     use super::*;
+    use alloc::vec;
+
+    /// Build a minimal uncompressed ZIP archive (the layout `torch.save` writes).
+    fn make_stored_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut central = Vec::new();
+        for &(name, data) in entries {
+            let local_off = out.len() as u32;
+            let name_bytes = name.as_bytes();
+            let len = data.len() as u32;
+            // Local file header (30 bytes + name + data)
+            out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+            out.extend_from_slice(&20u16.to_le_bytes()); // version needed
+            out.extend_from_slice(&0u16.to_le_bytes()); // flags
+            out.extend_from_slice(&0u16.to_le_bytes()); // method: stored
+            out.extend_from_slice(&0u16.to_le_bytes()); // time
+            out.extend_from_slice(&0u16.to_le_bytes()); // date
+            out.extend_from_slice(&0u32.to_le_bytes()); // crc32 (unchecked)
+            out.extend_from_slice(&len.to_le_bytes()); // compressed size
+            out.extend_from_slice(&len.to_le_bytes()); // uncompressed size
+            out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes()); // extra len
+            out.extend_from_slice(name_bytes);
+            out.extend_from_slice(data);
+
+            // Central directory header (46 bytes + name)
+            central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+            central.extend_from_slice(&20u16.to_le_bytes()); // version made by
+            central.extend_from_slice(&20u16.to_le_bytes()); // version needed
+            central.extend_from_slice(&0u16.to_le_bytes()); // flags
+            central.extend_from_slice(&0u16.to_le_bytes()); // method: stored
+            central.extend_from_slice(&0u16.to_le_bytes()); // time
+            central.extend_from_slice(&0u16.to_le_bytes()); // date
+            central.extend_from_slice(&0u32.to_le_bytes()); // crc32
+            central.extend_from_slice(&len.to_le_bytes()); // compressed size
+            central.extend_from_slice(&len.to_le_bytes()); // uncompressed size
+            central.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes()); // extra len
+            central.extend_from_slice(&0u16.to_le_bytes()); // comment len
+            central.extend_from_slice(&0u16.to_le_bytes()); // disk number
+            central.extend_from_slice(&0u16.to_le_bytes()); // internal attrs
+            central.extend_from_slice(&0u32.to_le_bytes()); // external attrs
+            central.extend_from_slice(&local_off.to_le_bytes());
+            central.extend_from_slice(name_bytes);
+        }
+        let cd_off = out.len() as u32;
+        let cd_len = central.len() as u32;
+        out.extend_from_slice(&central);
+        // End of central directory record (22 bytes)
+        out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&cd_len.to_le_bytes());
+        out.extend_from_slice(&cd_off.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
+    fn push_str(pkl: &mut Vec<u8>, s: &str) {
+        pkl.push(0x8c); // SHORT_BINUNICODE
+        pkl.push(s.len() as u8);
+        pkl.extend_from_slice(s.as_bytes());
+    }
+
+    fn push_f64_list(pkl: &mut Vec<u8>, val: f64, count: usize) {
+        pkl.push(b']');
+        pkl.push(b'(');
+        for _ in 0..count {
+            pkl.push(b'G');
+            pkl.extend_from_slice(&val.to_bits().to_be_bytes());
+        }
+        pkl.push(b'e');
+    }
 
     /// A `.pth` `state_dict` with a nested `clip_thres` dict (the shape
     /// `set_clip_thres`/`feature_clipping` write) flattens its scalar lists into
     /// `Checkpoint::list` under `clip_thres.<layer>.<key>`, alongside the tensors and ints.
     #[test]
     fn clip_thres_nested_dict_flattens() {
-        let bytes = std::fs::read("/tmp/clip_test.pth")
-            .expect("run the /tmp/clip_test.pth generator (torch.save a nested clip_thres dict)");
+        let mut pkl = vec![0x80, 0x02, b'}']; // PROTO 2, EMPTY_DICT
+
+        // "conv1.weight": torch._utils._rebuild_tensor_v2(storage("0"), 0, (1,), (1,))
+        push_str(&mut pkl, "conv1.weight");
+        pkl.push(b'c');
+        pkl.extend_from_slice(b"torch._utils\n_rebuild_tensor_v2\n");
+        pkl.push(b'(');
+        // persistent storage tuple: ('storage', torch.FloatStorage, '0', 'cpu', 1)
+        pkl.push(b'(');
+        push_str(&mut pkl, "storage");
+        pkl.push(b'c');
+        pkl.extend_from_slice(b"torch\nFloatStorage\n");
+        push_str(&mut pkl, "0");
+        push_str(&mut pkl, "cpu");
+        pkl.extend_from_slice(&[b'K', 1, b't', b'Q']);
+        // offset=0, shape=(1,), stride=(1,)
+        pkl.extend_from_slice(&[b'K', 0]);
+        pkl.extend_from_slice(&[b'(', b'K', 1, b't']);
+        pkl.extend_from_slice(&[b'(', b'K', 1, b't']);
+        pkl.extend_from_slice(b"tRs");
+
+        // "epoch": 3
+        push_str(&mut pkl, "epoch");
+        pkl.extend_from_slice(&[b'K', 3, b's']);
+
+        // "clip_thres": { "E1B": { "MinList": [-1.5; 160], "MaxList": [1.5; 160] },
+        //                 "HE1": { "MinList": [-2.0; 64], "MaxList": [2.0; 64] } }
+        push_str(&mut pkl, "clip_thres");
+        pkl.push(b'}');
+        push_str(&mut pkl, "E1B");
+        pkl.push(b'}');
+        push_str(&mut pkl, "MinList");
+        push_f64_list(&mut pkl, -1.5, 160);
+        pkl.push(b's');
+        push_str(&mut pkl, "MaxList");
+        push_f64_list(&mut pkl, 1.5, 160);
+        pkl.push(b's');
+        pkl.push(b's');
+
+        push_str(&mut pkl, "HE1");
+        pkl.push(b'}');
+        push_str(&mut pkl, "MinList");
+        push_f64_list(&mut pkl, -2.0, 64);
+        pkl.push(b's');
+        push_str(&mut pkl, "MaxList");
+        push_f64_list(&mut pkl, 2.0, 64);
+        pkl.push(b's');
+        pkl.push(b's');
+        pkl.push(b's');
+
+        pkl.push(b'.'); // STOP
+
+        let bytes = make_stored_zip(&[("archive/data.pkl", &pkl), ("archive/data/0", &[0u8; 4])]);
         let ck = Checkpoint::parse(&bytes).unwrap();
         assert_eq!(
             ck.list("clip_thres.E1B.MinList"),

@@ -2193,7 +2193,7 @@ mod oracle {
                 // whole backward — ⟨d_yh, v⟩ must equal ⟨d_rec, rec(y+εv)−rec(y)⟩/ε.
                 let mut v = rp.y_hat.clone();
                 for (k, x) in v.data.iter_mut().enumerate() {
-                    *x = ((k * 2654435761usize) % 997) as f32 / 997.0 - 0.5;
+                    *x = (((k as u64) * 2_654_435_761u64) % 997) as f32 / 997.0 - 0.5;
                 }
                 let lhs: f64 = d_yh
                     .data
@@ -2299,7 +2299,7 @@ mod oracle {
         let (h, w, lh, lw) = (64usize, 64usize, 4usize, 4usize);
         let mut y = crate::tensor::Tensor::<f32>::zeros(160, lh, lw).unwrap();
         for (k, v) in y.data.iter_mut().enumerate() {
-            *v = ((k * 2654435761usize) % 1021) as f32 / 1021.0 - 0.5;
+            *v = (((k as u64) * 2_654_435_761u64) % 1021) as f32 / 1021.0 - 0.5;
         }
         let (rec_t, tape) = synthesis
             .forward_tape(
