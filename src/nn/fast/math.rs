@@ -211,6 +211,7 @@ exp_lanes!(
     i32x8,
     F32x8Convert
 );
+#[cfg(all(target_arch = "x86_64", feature = "avx512"))]
 exp_lanes!(
     cephes_exp16,
     sigmoid16,
