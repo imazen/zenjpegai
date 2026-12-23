@@ -45,19 +45,6 @@ fn convert_range(x: f32, in_max: f32, out_max: f32) -> f32 {
     ((x - 0.0) / in_max) * out_max + 0.0
 }
 
-/// Final picture: interleaved RGB samples, one `u16` per sample (8- and 10-bit share it).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RgbImage {
-    /// Picture width in samples.
-    pub width: usize,
-    /// Picture height in samples.
-    pub height: usize,
-    /// Bits per sample (values in `[0, 2^bit_depth - 1]`).
-    pub bit_depth: u8,
-    /// `[r, g, b, r, g, b, ...]`, row-major.
-    pub data: Vec<u16>,
-}
-
 /// Float RGB planes in `[0, 255]`, before rounding (what the reference hashes as its "MD5").
 #[derive(Clone, Debug)]
 pub struct RgbPlanes {
@@ -295,38 +282,6 @@ fn convert_pixels(
     }
 }
 
-/// Decoded YUV picture (`colour_transform_idx = 0`: the source was YUV and stays YUV), chroma
-/// in the source's subsampling, one `u16` per sample.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct YuvImage {
-    /// Luma plane width in samples.
-    pub width: usize,
-    /// Luma plane height in samples.
-    pub height: usize,
-    /// Chroma plane width in samples (equals `width` at 4:4:4, halved at 4:2:2 / 4:2:0).
-    pub chroma_width: usize,
-    /// Chroma plane height in samples (equals `height` at 4:4:4 / 4:2:2, halved at 4:2:0).
-    pub chroma_height: usize,
-    /// Bits per sample (values in `[0, 2^bit_depth - 1]`), shared by all three planes.
-    pub bit_depth: u8,
-    /// Luma plane, row-major.
-    pub y: Vec<u16>,
-    /// Cb/U chroma plane, row-major, `chroma_width x chroma_height`.
-    pub u: Vec<u16>,
-    /// Cr/V chroma plane, row-major, `chroma_width x chroma_height`.
-    pub v: Vec<u16>,
-}
-
-/// What a stream decodes to.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Picture {
-    /// Interleaved RGB (the common case: `colour_transform_idx != 0`, or a YUV source
-    /// colour-converted on decode).
-    Rgb(RgbImage),
-    /// Planar YUV in the source's chroma subsampling (`colour_transform_idx == 0`).
-    Yuv(YuvImage),
-}
-
 /// One plane: clip to the internal range, scale to `[0, 2^depth - 1]`, round half to even.
 pub fn quantize_plane(data: &[f32], bit_depth: u8) -> Vec<u16> {
     quantize_plane_par(cfg!(feature = "parallel"), data, bit_depth)
@@ -358,87 +313,17 @@ fn write_plane<T: Send>(
     });
 }
 
-/// The tail of the decoder for planes already in the source's chroma format (post-filters, if
-/// any, have run): colour transform, clip, quantise to the stream's bit depth.
-pub fn finish(hdr: &PictureHeader, planes: &Planes) -> Result<Picture> {
-    finish_par(cfg!(feature = "parallel"), hdr, planes)
-}
-
-/// [`finish`], pooled colour + quantise work when `parallel` holds.
-pub(crate) fn finish_par(parallel: bool, hdr: &PictureHeader, planes: &Planes) -> Result<Picture> {
-    finish_with(
-        parallel,
-        hdr,
-        planes,
-        |rgb| quantize_par(parallel, rgb, hdr.bit_depth).map(Picture::Rgb),
-        || {
-            let (y, uv) = crate::decoder::stats::join2(
-                parallel,
-                || quantize_plane_par(parallel, &planes.y.data, hdr.bit_depth),
-                || {
-                    (
-                        quantize_plane_par(parallel, &planes.u.data, hdr.bit_depth),
-                        quantize_plane_par(parallel, &planes.v.data, hdr.bit_depth),
-                    )
-                },
-            );
-            let _planes_charge = crate::mem::Charge::new(
-                crate::mem::vec_bytes(&y)
-                    + crate::mem::vec_bytes(&uv.0)
-                    + crate::mem::vec_bytes(&uv.1),
-            );
-            Ok(Picture::Yuv(YuvImage {
-                width: planes.y.w,
-                height: planes.y.h,
-                chroma_width: planes.u.w,
-                chroma_height: planes.u.h,
-                bit_depth: hdr.bit_depth,
-                y,
-                u: uv.0,
-                v: uv.1,
-            }))
-        },
-    )
-}
-
-fn finish_with<T>(
-    parallel: bool,
-    hdr: &PictureHeader,
-    planes: &Planes,
-    rgb: impl FnOnce(&RgbPlanes) -> Result<T>,
-    yuv: impl FnOnce() -> Result<T>,
-) -> Result<T> {
-    if hdr.bit_depth != 8 && hdr.bit_depth != 10 {
-        return Err(Error::InvalidData("bit depth must be 8 or 10"));
-    }
-    match hdr.colour_transform {
-        ColourTransform::Bt709 => {
-            if (hdr.s_ver, hdr.s_hor) != (1, 1) {
-                return Err(Error::Unsupported(
-                    "RGB output from a chroma-subsampled source",
-                ));
-            }
-            rgb(&to_rgb_planes_owned_par(parallel, hdr, planes.clone())?)
-        }
-        ColourTransform::None => yuv(),
-        ColourTransform::Custom { .. } => Err(Error::Unsupported("user-defined colour transform")),
-    }
-}
-
-pub(crate) fn finish_image(
+/// Finalize reconstructed planes in the source chroma format as a native host image.
+/// The planes are consumed so RGB reconstruction can reuse their allocations.
+pub fn finish_image(
     parallel: bool,
     hdr: &PictureHeader,
     rendering: &RenderingInfo,
-    planes: &Planes,
+    planes: Planes,
     color_context: Option<&ColorSpace>,
 ) -> Result<ImageBuf> {
     let depth = hdr.bit_depth;
-    let storage = if depth == 8 {
-        SampleType::U8
-    } else {
-        SampleType::U16
-    };
-    let packing = sample_packing(storage, depth)?;
+    output_storage(depth)?;
     let cicp = rendering_cicp(rendering);
     let color = if let Some(external) = color_context {
         let projected = hdr_cicp(external)?;
@@ -457,36 +342,20 @@ pub(crate) fn finish_image(
     } else {
         output_color(cicp)
     };
-    let hdr_metadata = output_hdr(rendering);
-    finish_with(
-        parallel,
-        hdr,
-        planes,
-        |rgb| {
-            let format = rgb_output_format(depth, color.clone())?;
-            let (width, height) = (rgb.width as u32, rgb.height as u32);
-            let pixels = if depth == 8 {
-                let samples = quantize_rgb(parallel, rgb, depth, |v| v as u8)?;
-                PixelBuf::from_samples(samples, width, height, format)
-            } else {
-                let samples = quantize_rgb(parallel, rgb, depth, core::convert::identity)?;
-                PixelBuf::from_samples(samples, width, height, format)
+    match hdr.colour_transform {
+        ColourTransform::Bt709 => {
+            if (hdr.s_ver, hdr.s_hor) != (1, 1) {
+                return Err(Error::Unsupported(
+                    "RGB output from a chroma-subsampled source",
+                ));
             }
-            .map_err(|_| Error::InvalidData("invalid RGB output buffer"))?;
-            let pixels = match cicp {
-                Some(cicp) => pixels.with_origin(ColorOrigin::from_cicp(cicp)),
-                None => pixels,
-            };
-            Ok(ImageBuf::from_primary(
-                pixels.with_hdr(hdr_metadata.clone()),
-            ))
-        },
-        || {
+            let rgb = to_rgb_planes_owned_par(parallel, hdr, planes)?;
+            let pixels = quantize_packed(parallel, &rgb, depth, color)?;
+            Ok(tag_rgb(pixels, rendering))
+        }
+        ColourTransform::None => {
             let make_plane = |plane: &Tensor<f32>, role, horizontal, vertical| {
-                let format = PlaneFormat::new(role, storage)
-                    .with_subsampling(horizontal, vertical)
-                    .try_with_packing(packing)
-                    .map_err(|_| Error::InvalidData("invalid YUV output packing"))?;
+                let format = output_plane_format(depth, role, horizontal, vertical)?;
                 let (width, height) = (plane.w as u32, plane.h as u32);
                 let buf = if depth == 8 {
                     let mut samples = sample_vec(plane.data.len())?;
@@ -517,38 +386,157 @@ pub(crate) fn finish_image(
                     )
                 },
             );
-            let mut image = PlanarBuf::new(
-                planes.y.w as u32,
-                planes.y.h as u32,
+            tag_planar(
+                hdr,
+                rendering,
+                color,
+                (planes.y.w as u32, planes.y.h as u32),
                 alloc::vec![y?, uv.0?, uv.1?],
             )
-            .map_err(|_| Error::InvalidData("invalid planar output geometry"))?;
-            if let Some(cicp) = cicp {
-                image = image
-                    .with_color(color.clone())
-                    .with_matrix_coefficients(MatrixCoefficients::from_code(
-                        cicp.matrix_coefficients,
-                    ))
-                    .with_range_override(cicp_range(cicp))
-                    .with_origin(ColorOrigin::from_cicp(cicp));
+        }
+        ColourTransform::Custom { .. } => Err(Error::Unsupported("user-defined colour transform")),
+    }
+}
+
+fn output_storage(depth: u8) -> Result<SampleType> {
+    match depth {
+        8 => Ok(SampleType::U8),
+        10 => Ok(SampleType::U16),
+        _ => Err(Error::InvalidData("bit depth must be 8 or 10")),
+    }
+}
+
+fn output_plane_format(
+    depth: u8,
+    role: PlaneRole,
+    horizontal: u8,
+    vertical: u8,
+) -> Result<PlaneFormat> {
+    let storage = output_storage(depth)?;
+    PlaneFormat::new(role, storage)
+        .with_subsampling(horizontal, vertical)
+        .try_with_packing(sample_packing(storage, depth)?)
+        .map_err(|_| Error::InvalidData("invalid YUV output packing"))
+}
+
+fn tag_rgb(pixels: PixelBuf, rendering: &RenderingInfo) -> ImageBuf {
+    let pixels = match rendering_cicp(rendering) {
+        Some(cicp) => pixels.with_origin(ColorOrigin::from_cicp(cicp)),
+        None => pixels,
+    };
+    ImageBuf::from_primary(pixels.with_hdr(output_hdr(rendering)))
+}
+
+fn tag_planar(
+    hdr: &PictureHeader,
+    rendering: &RenderingInfo,
+    color: ColorSpace,
+    (width, height): (u32, u32),
+    planes: Vec<PlaneBuf>,
+) -> Result<ImageBuf> {
+    let mut image = PlanarBuf::new(width, height, planes)
+        .map_err(|_| Error::InvalidData("invalid planar output geometry"))?;
+    if let Some(cicp) = rendering_cicp(rendering) {
+        image = image
+            .with_color(color)
+            .with_matrix_coefficients(MatrixCoefficients::from_code(cicp.matrix_coefficients))
+            .with_range_override(cicp_range(cicp))
+            .with_origin(ColorOrigin::from_cicp(cicp));
+    }
+    if (hdr.s_ver, hdr.s_hor) == (2, 2)
+        && let Some(cicp) = rendering.cicp
+    {
+        let siting = match cicp.chroma420_sample_loc_type {
+            0 => ChromaSiting::Left,
+            1 => ChromaSiting::Center,
+            2 => ChromaSiting::TopLeft,
+            3 => ChromaSiting::Top,
+            4 => ChromaSiting::BottomLeft,
+            5 => ChromaSiting::Bottom,
+            _ => ChromaSiting::Unknown,
+        };
+        image = image.with_chroma_siting(siting);
+    }
+    Ok(ImageBuf::from_primary(
+        image.with_hdr(output_hdr(rendering)),
+    ))
+}
+
+/// Adopt the sample readback from a GPU quantization stage using the same descriptors as
+/// the CPU output. The readback holds one u16 per code, in RGB or Y/Cb/Cr order.
+#[cfg(feature = "unstable-internals")]
+pub fn image_from_quantized(
+    hdr: &PictureHeader,
+    rendering: &RenderingInfo,
+    samples: Vec<u16>,
+) -> Result<ImageBuf> {
+    let depth = hdr.bit_depth;
+    if !matches!((hdr.s_ver, hdr.s_hor), (1, 1) | (1, 2) | (2, 2)) {
+        return Err(Error::InvalidData("invalid readback chroma subsampling"));
+    }
+    let storage = output_storage(depth)?;
+    let color = output_color(rendering_cicp(rendering));
+    let (width, height) = hdr.display_size();
+    let size = (width as usize)
+        .checked_mul(height as usize)
+        .ok_or(Error::InvalidData("output image size overflow"))?;
+    match hdr.colour_transform {
+        ColourTransform::Bt709 => {
+            if (hdr.s_ver, hdr.s_hor) != (1, 1) || size.checked_mul(3) != Some(samples.len()) {
+                return Err(Error::InvalidData("invalid RGB readback geometry"));
             }
-            if (hdr.s_ver, hdr.s_hor) == (2, 2)
-                && let Some(cicp) = rendering.cicp
-            {
-                let siting = match cicp.chroma420_sample_loc_type {
-                    0 => ChromaSiting::Left,
-                    1 => ChromaSiting::Center,
-                    2 => ChromaSiting::TopLeft,
-                    3 => ChromaSiting::Top,
-                    4 => ChromaSiting::BottomLeft,
-                    5 => ChromaSiting::Bottom,
-                    _ => ChromaSiting::Unknown,
+            let format = rgb_output_format(depth, color)?;
+            let pixels = if storage == SampleType::U8 {
+                let mut bytes = sample_vec(samples.len())?;
+                bytes.extend(samples.into_iter().map(|v| v as u8));
+                PixelBuf::from_samples(bytes, width, height, format)
+            } else {
+                PixelBuf::from_samples(samples, width, height, format)
+            }
+            .map_err(|_| Error::InvalidData("invalid RGB readback"))?;
+            Ok(tag_rgb(pixels, rendering))
+        }
+        ColourTransform::None => {
+            let mut remaining = samples.as_slice();
+            let mut plane = |role, horizontal: u8, vertical: u8| {
+                let w = width.div_ceil(u32::from(horizontal));
+                let h = height.div_ceil(u32::from(vertical));
+                let n = (w as usize)
+                    .checked_mul(h as usize)
+                    .filter(|&len| len <= size)
+                    .ok_or(Error::InvalidData("output plane size overflow"))?;
+                let (src, rest) = remaining
+                    .split_at_checked(n)
+                    .ok_or(Error::InvalidData("short YUV readback"))?;
+                remaining = rest;
+                let format = output_plane_format(depth, role, horizontal, vertical)?;
+                let buf = if storage == SampleType::U8 {
+                    let mut bytes = sample_vec(n)?;
+                    bytes.extend(src.iter().map(|&v| v as u8));
+                    PlaneBuf::from_samples(bytes, w, h, format)
+                } else {
+                    let mut words = sample_vec(n)?;
+                    words.extend_from_slice(src);
+                    PlaneBuf::from_samples(words, w, h, format)
                 };
-                image = image.with_chroma_siting(siting);
+                buf.map_err(|_| Error::InvalidData("invalid YUV readback"))
+            };
+            let y = plane(PlaneRole::Y, 1, 1)?;
+            let cb = plane(PlaneRole::Cb, hdr.s_hor, hdr.s_ver)?;
+            let cr = plane(PlaneRole::Cr, hdr.s_hor, hdr.s_ver)?;
+            if !remaining.is_empty() {
+                return Err(Error::InvalidData("trailing YUV readback"));
             }
-            Ok(ImageBuf::from_primary(image.with_hdr(hdr_metadata.clone())))
-        },
-    )
+            tag_planar(
+                hdr,
+                rendering,
+                color,
+                (width, height),
+                alloc::vec![y, cb, cr],
+            )
+        }
+        ColourTransform::Custom { .. } => Err(Error::Unsupported("user-defined colour transform")),
+    }
 }
 
 pub(crate) fn rendering_cicp(rendering: &RenderingInfo) -> Option<Cicp> {
@@ -607,22 +595,32 @@ pub(crate) fn output_color(cicp: Option<Cicp>) -> ColorSpace {
     ColorSpace::untagged(3, AlphaMode::None)
 }
 
-/// `ImageIO.write_png` quantisation: internal range → `[0, 2^depth - 1]`, round half to even.
-pub fn quantize(rgb: &RgbPlanes, bit_depth: u8) -> Result<RgbImage> {
-    quantize_par(cfg!(feature = "parallel"), rgb, bit_depth)
+/// Quantize diagnostic float RGB planes to a packed, untagged pixel buffer.
+pub fn quantize(rgb: &RgbPlanes, bit_depth: u8) -> Result<PixelBuf> {
+    quantize_packed(
+        cfg!(feature = "parallel"),
+        rgb,
+        bit_depth,
+        ColorSpace::untagged(3, AlphaMode::None),
+    )
 }
 
-/// [`quantize`], chunked over the pixels when `parallel` holds.
-pub(crate) fn quantize_par(parallel: bool, rgb: &RgbPlanes, bit_depth: u8) -> Result<RgbImage> {
-    if bit_depth != 8 && bit_depth != 10 {
-        return Err(Error::InvalidArgument("output bit depth must be 8 or 10"));
-    }
-    Ok(RgbImage {
-        width: rgb.width,
-        height: rgb.height,
-        bit_depth,
-        data: quantize_rgb(parallel, rgb, bit_depth, core::convert::identity)?,
-    })
+fn quantize_packed(
+    parallel: bool,
+    rgb: &RgbPlanes,
+    depth: u8,
+    color: ColorSpace,
+) -> Result<PixelBuf> {
+    let format = rgb_output_format(depth, color)?;
+    let (width, height) = (rgb.width as u32, rgb.height as u32);
+    let pixels = if depth == 8 {
+        let samples = quantize_rgb(parallel, rgb, depth, |v| v as u8)?;
+        PixelBuf::from_samples(samples, width, height, format)
+    } else {
+        let samples = quantize_rgb(parallel, rgb, depth, core::convert::identity)?;
+        PixelBuf::from_samples(samples, width, height, format)
+    };
+    pixels.map_err(|_| Error::InvalidData("invalid RGB output buffer"))
 }
 
 fn quantize_rgb<T: Default + Copy + Send>(
@@ -726,7 +724,7 @@ mod tests {
             }),
             ..RenderingInfo::default()
         };
-        let image = finish_image(false, &header, &rendering, &planes, None).unwrap();
+        let image = finish_image(false, &header, &rendering, planes, None).unwrap();
         let planar = image.as_view().primary().into_planar().unwrap();
         assert_eq!(planar.size(), (3, 2));
         assert_eq!(planar.chroma_siting(), ChromaSiting::TopLeft);

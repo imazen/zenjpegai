@@ -900,7 +900,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
 }
 
 /// The CPU output stage (`zenjpegai::decoder::output::finish`) on the GPU: the planar `f32`
-/// picture `emit` wrote becomes the packed `u16` samples the `Picture` types hold, two per
+/// picture `emit` wrote becomes the packed `u16` sample transport, two per
 /// `u32` (low half first — a little-endian `&[u16]` view of the words is the sample stream).
 /// `mode` 0 = planar YUV: luma at display size, then `u` and `v` planes gathered with the coded
 /// subsampling step into `cw x ch`, concatenated. `mode` 1 = interleaved RGB (BT.709, the same

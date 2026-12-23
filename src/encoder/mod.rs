@@ -37,7 +37,7 @@ mod rdlr;
 pub(crate) mod rendering;
 mod tiles;
 
-pub use colour::{AnalysisInput, SourceImage, SourceMeta, preprocess, preprocess_rgb};
+pub use colour::{AnalysisInput, SourceMeta, preprocess, read_yuv};
 pub use filters::icci::{EicciConfig, EicciLoss};
 pub use limits::{EncodeLimits, estimate_encode_memory};
 pub use rate::{BDL_SEARCH_RANGE, RateEstimate, RateMatch, search_beta};
@@ -58,8 +58,6 @@ use crate::container::{CodestreamWriter, Marker, join_dependent_regions, join_th
 use crate::decoder::entropy::{
     ComponentScales, GrfsFlags, channel_step, component_scales_with, distribution_index,
 };
-#[cfg(feature = "cli")]
-use crate::decoder::output::RgbImage;
 use crate::decoder::reconstruct::{HD_MCM_TILE_OVERLAP, hyper_crop};
 use crate::error::{Error, Result};
 use crate::header::{
@@ -442,7 +440,7 @@ impl Encoder {
     }
 
     /// Predicted heap use of encoding a `width` x `height` picture at operating point `op`
-    /// (see [`estimate_encode_memory`]). `rate_matched` is what [`Encoder::encode_to_bpp`] does.
+    /// (see [`estimate_encode_memory`]). `rate_matched` is what [`Encoder::encode_image_to_bpp`] does.
     pub fn estimate_memory(
         &self,
         width: u64,
@@ -535,23 +533,11 @@ impl Encoder {
         Ok(set)
     }
 
-    /// Encode a source picture using the sample containers [`crate::RgbImage`] and
-    /// [`crate::YuvImage`]. RGB uses the BT.709 transform. For planar YUV, the chroma
-    /// plane sizes determine the source subsampling and the encoder keeps the YUV codes.
-    pub fn encode(
-        &self,
-        src: impl Into<SourceImage>,
-        params: EncodeParams,
-    ) -> core::result::Result<Vec<u8>, At<Error>> {
-        self.encode_with(src, params, &enough::Unstoppable)
-    }
-
     /// Encode a borrowed zenpixels image. Accepts interleaved RGB or separate Y, Cb and Cr
     /// planes (4:4:4, 4:2:2 or 4:2:0), with full-width or LSB-aligned unsigned codes in
-    /// 8- or 16-bit native-endian storage. Supported precisions are 8, 10, 12, 14
-    /// and 16 bits. The decoder supports 8 and 10 bits. Each row uses its own stride.
+    /// 8-bit or 10-bit codes in native-endian storage. Each row uses its own stride.
     ///
-    /// RGB uses the same BT.709 transform as [`Self::encode`]. YUV codes are used at their
+    /// RGB uses the BT.709 coding transform. YUV codes are used at their
     /// supplied subsampling. Tagged inputs carry their color description in RDI.
     /// Supports full-range sRGB and 10-bit BT.2020 PQ or HLG at full or narrow range.
     /// Tagged YUV needs its matrix and, for 4:2:0, its chroma siting. Untagged inputs
@@ -602,7 +588,7 @@ impl Encoder {
     ///
     /// Returns the codestream, optional external HDR color context as described by
     /// [`Self::encode_image_with_color_context`], and a tracked-heap report. The report
-    /// covers the process when calls overlap, as in [`Self::encode_report`].
+    /// covers the process when calls overlap.
     pub fn encode_image_report(
         &self,
         image: ImageView<'_>,
@@ -624,103 +610,29 @@ impl Encoder {
         stop: &dyn enough::Stop,
         color_context: Option<&mut Option<ColorSpace>>,
     ) -> core::result::Result<Vec<u8>, At<Error>> {
-        let signal = Source::image_signal(image).map_err(|e| at!(e))?;
-        self.encode_inner(
-            &Source::Native(&signal),
-            params,
-            quality_map,
-            stop,
-            false,
-            color_context,
-        )
-        .map(|(stream, _)| stream)
-        .map_err(|e| at!(e))
+        let source = Source::new(image).map_err(|e| at!(e))?;
+        self.encode_inner(&source, params, quality_map, stop, false, color_context)
+            .map(|(stream, _)| stream)
+            .map_err(|e| at!(e))
     }
 
-    /// [`Encoder::encode`] with a quality map: one `qp` in `-8..=8` per *latent* position
-    /// (`ceil(height / 16) x ceil(width / 16)`), shared by both components. A positive `qp`
-    /// spends more bits there. [`QualityMap::from_indices`] and [`QualityMap::from_roi_rects`]
-    /// build maps from explicit indices or rectangles in latent coordinates.
-    pub fn encode_with_quality_map(
+    /// Encode an image and retain the component traces used by the reference oracles.
+    /// Keep any returned external color context beside the codestream.
+    #[allow(clippy::type_complexity)]
+    pub fn encode_image_traced(
         &self,
-        src: impl Into<SourceImage>,
-        params: EncodeParams,
-        quality_map: &QualityMap,
-    ) -> core::result::Result<Vec<u8>, At<Error>> {
-        self.encode_inner(
-            &Source::Legacy(&src.into()),
-            params,
-            Some(quality_map),
-            &enough::Unstoppable,
-            false,
-            None,
-        )
-        .map(|(stream, _)| stream)
-        .map_err(|e| at!(e))
-    }
-
-    /// [`Encoder::encode`] with cooperative cancellation. `stop` is checked between network
-    /// layers and stages, never per sample.
-    pub fn encode_with(
-        &self,
-        src: impl Into<SourceImage>,
-        params: EncodeParams,
-        stop: &dyn enough::Stop,
-    ) -> core::result::Result<Vec<u8>, At<Error>> {
-        self.encode_inner(
-            &Source::Legacy(&src.into()),
-            params,
-            None,
-            stop,
-            false,
-            None,
-        )
-        .map(|(stream, _)| stream)
-        .map_err(|e| at!(e))
-    }
-
-    /// [`Encoder::encode_with`] that also reports the tracked heap the call used (see
-    /// [`crate::MemoryReport`], [`crate::MemoryWatch`] — under concurrent callers the number
-    /// is the process's, an upper bound of this call's).
-    pub fn encode_report(
-        &self,
-        src: impl Into<SourceImage>,
-        params: EncodeParams,
-        stop: &dyn enough::Stop,
-    ) -> core::result::Result<(Vec<u8>, crate::MemoryReport), At<Error>> {
-        let watch = crate::mem::MemoryWatch::new();
-        let stream = self.encode_with(src, params, stop)?;
-        Ok((stream, watch.report()))
-    }
-
-    /// [`Encoder::encode`] that also returns the intermediates of both components (luma,
-    /// chroma). Used by the parity tests against the reference encoder's own dumps.
-    pub fn encode_traced(
-        &self,
-        src: impl Into<SourceImage>,
-        params: EncodeParams,
-    ) -> core::result::Result<(Vec<u8>, [ComponentTrace; 2]), At<Error>> {
-        self.encode_traced_with(src, params, None)
-    }
-
-    /// [`Encoder::encode_traced`] with a quality map.
-    pub fn encode_traced_with(
-        &self,
-        src: impl Into<SourceImage>,
+        image: ImageView<'_>,
         params: EncodeParams,
         quality_map: Option<&QualityMap>,
-    ) -> core::result::Result<(Vec<u8>, [ComponentTrace; 2]), At<Error>> {
+        stop: &dyn enough::Stop,
+    ) -> core::result::Result<(Vec<u8>, Option<ColorSpace>, [ComponentTrace; 2]), At<Error>> {
+        let source = Source::new(image).map_err(|e| at!(e))?;
+        let mut context = None;
         let (stream, components) = self
-            .encode_inner(
-                &Source::Legacy(&src.into()),
-                params,
-                quality_map,
-                &enough::Unstoppable,
-                true,
-                None,
-            )
+            .encode_inner(&source, params, quality_map, stop, true, Some(&mut context))
             .map_err(|e| at!(e))?;
-        Self::trace(stream, components, quality_map).map_err(|e| at!(e))
+        let (stream, trace) = Self::trace(stream, components, quality_map).map_err(|e| at!(e))?;
+        Ok((stream, context, trace))
     }
 
     fn trace(
@@ -776,11 +688,20 @@ impl Encoder {
         // Latents carry no source metadata: the reference's default (8 bit, 4:4:4, BT.709).
         let meta = SourceMeta::resolve(1, 1, 8, ColourTransform::Bt709, params.c_ver, params.c_hor)
             .map_err(|e| at!(e))?;
-        self.encode_latents_with(latents, z_hats, width, height, &meta, params, quality_map)
+        self.encode_latents_with(
+            latents,
+            z_hats,
+            width,
+            height,
+            &meta,
+            &RenderingInfo::default(),
+            params,
+            quality_map,
+        )
     }
 
-    /// [`Self::encode_latents`] with an explicit [`SourceMeta`]: callers that ran the analysis
-    /// on a non-BT.709 source (e.g. `GpuEncoder` on a `SourceImage::Yuv`) keep the source's
+    /// [`Self::encode_latents`] with explicit source syntax and rendering information: callers that ran the analysis
+    /// on a non-BT.709 source (e.g. a planar GPU input) keep the source's
     /// `s_ver`/`s_hor`/`colour_transform_idx` in the stream header instead of the 4:4:4 default.
     #[allow(clippy::too_many_arguments)]
     pub fn encode_latents_with(
@@ -790,6 +711,7 @@ impl Encoder {
         width: usize,
         height: usize,
         meta: &SourceMeta,
+        rendering: &RenderingInfo,
         params: EncodeParams,
         quality_map: Option<&QualityMap>,
     ) -> core::result::Result<(Vec<u8>, [ComponentTrace; 2]), At<Error>> {
@@ -803,7 +725,7 @@ impl Encoder {
                 width,
                 height,
                 meta,
-                &RenderingInfo::default(),
+                rendering,
                 params,
                 quality_map,
                 &enough::Unstoppable,
@@ -899,36 +821,23 @@ impl Encoder {
     }
 
     /// Encode to a target rate in bits per (luma) pixel, choosing the trained model and the
-    /// quantiser displacement (`bitrate_matcher`; see [`rate`] for what is and is not ported).
+    /// quantiser displacement (the reference's `bitrate_matcher`).
     ///
     /// The analysis transform and the hyper-encoder do not depend on the displacement, so each
     /// model's latents are computed once and every trial re-codes from them; the reference
     /// re-runs the whole analysis per trial.
     /// `params.model_id` and `params.beta_displacement_log` are ignored (that is what the search
     /// decides); every other field applies.
-    pub fn encode_to_bpp(
+    pub fn encode_image_to_bpp(
         &self,
-        src: impl Into<SourceImage>,
+        image: ImageView<'_>,
         target_bpp: f64,
         params: EncodeParams,
     ) -> core::result::Result<(Vec<u8>, RateMatch), At<Error>> {
-        self.encode_to_bpp_with(src, target_bpp, params, &enough::Unstoppable)
+        self.encode_image_to_bpp_with(image, target_bpp, params, &enough::Unstoppable)
     }
 
-    /// [`Encoder::encode_to_bpp`] with cooperative cancellation.
-    pub fn encode_to_bpp_with(
-        &self,
-        src: impl Into<SourceImage>,
-        target_bpp: f64,
-        params: EncodeParams,
-        stop: &dyn enough::Stop,
-    ) -> core::result::Result<(Vec<u8>, RateMatch), At<Error>> {
-        self.rate_match(&Source::Legacy(&src.into()), target_bpp, params, stop)
-            .map_err(|e| at!(e))
-    }
-
-    /// [`Self::encode_to_bpp_with`] for a borrowed zenpixels image. The image contract
-    /// is the same as [`Self::encode_image`].
+    /// [`Self::encode_image_to_bpp`] with cooperative cancellation.
     pub fn encode_image_to_bpp_with(
         &self,
         image: ImageView<'_>,
@@ -937,8 +846,7 @@ impl Encoder {
         stop: &dyn enough::Stop,
     ) -> core::result::Result<(Vec<u8>, RateMatch), At<Error>> {
         stop.check().map_err(|e| at!(Error::from(e)))?;
-        let signal = Source::image_signal(image).map_err(|e| at!(e))?;
-        let source = Source::Native(&signal);
+        let source = Source::new(image).map_err(|e| at!(e))?;
         self.rate_match(&source, target_bpp, params, stop)
             .map_err(|e| at!(e))
     }
@@ -1215,14 +1123,10 @@ impl Encoder {
         for b in cand {
             stop.check()?;
             let (stream, bpp) = trial([beta_y as i32, b])?;
-            let reco = match decoder
-                .decode_picture(&stream)
-                .map_err(|_| Error::InvalidData("uv_beta_search: trial decode failed"))?
-            {
-                crate::Picture::Yuv(y) => SourceImage::Yuv(y),
-                crate::Picture::Rgb(r) => SourceImage::Rgb(r),
-            };
-            let reco = colour::source_planes(&Source::Legacy(&reco), meta)?;
+            let reco = decoder
+                .decode_image(&stream)
+                .map_err(|_| Error::InvalidData("uv_beta_search: trial decode failed"))?;
+            let reco = colour::source_planes(&Source::new(reco.as_view())?, meta)?;
             let mse = |a: &[f32], b: &[f32]| -> f64 {
                 a.iter()
                     .zip(b)
@@ -1252,7 +1156,7 @@ impl Encoder {
         Ok(best.0)
     }
 
-    /// The analysis tile grid [`Encoder::encode`] would use for component `ccs` of a
+    /// The analysis tile grid [`Encoder::encode_image`] would use for component `ccs` of a
     /// `width x height` picture. Exposed for the parity tests and for diagnostics.
     pub fn analysis_tile_grid(
         width: usize,
@@ -2175,66 +2079,46 @@ impl Encoder {
     }
 }
 
-/// Read a PNG into the 8-bit RGB picture [`Encoder::encode`] takes (`cli` feature, zenpng).
-///
-/// 16-bit and paletted PNGs are reduced to 8-bit RGB by zenpng; alpha is dropped, as the
-/// reference's own PNG reader does.
+/// Read a PNG in its native packed format and preserve its color description.
 #[cfg(feature = "cli")]
-pub fn read_png_rgb8(bytes: &[u8]) -> Result<RgbImage> {
-    let info = zenpng::probe(bytes).map_err(|e| Error::InvalidArgument(png_err(e)))?;
-    let (w, h) = (info.width as usize, info.height as usize);
-    if w == 0 || h == 0 {
-        return Err(Error::InvalidArgument("empty PNG"));
+pub fn read_png(bytes: &[u8]) -> Result<zenpixels::PixelBuf> {
+    let decoded = zenpng::decode(
+        bytes,
+        &zenpng::PngDecodeConfig::default(),
+        &enough::Unstoppable,
+    )
+    .map_err(|_| Error::InvalidArgument("the input is not a readable PNG"))?;
+    let mut pixels = decoded.pixels;
+    // PNG expands significant RGB bits into the high bits of its 16-bit samples.
+    // Recover only a precision explicitly declared by sBIT.
+    let depth = match decoded.info.significant_bits {
+        Some(zenpng::SignificantBits::Rgb(r, g, b))
+            if r == g
+                && g == b
+                && matches!(r, 8 | 10)
+                && pixels.format().layout() == zenpixels::SampleLayout::RGB16 =>
+        {
+            r
+        }
+        _ => return Ok(pixels),
+    };
+    let origin = pixels.as_view().origin().cloned();
+    let format = zenpixels::PixelFormat::new_const(
+        crate::pixels::rgb16_lsb_layout(depth),
+        pixels.format().color().clone(),
+    );
+    for row in pixels.as_view_mut().rows_mut() {
+        for word in row.as_chunks_mut::<2>().0 {
+            *word = (u16::from_ne_bytes(*word) >> (16 - depth)).to_ne_bytes();
+        }
     }
-    let mut buf = alloc::vec![rgb::Rgb { r: 0u8, g: 0, b: 0 }; w * h];
-    zenpng::PngDecoderConfig::new()
-        .decode_into_rgb8(bytes, imgref::ImgRefMut::new(&mut buf, w, h))
-        .map_err(|e| Error::InvalidArgument(png_err(e)))?;
-    let mut data = Vec::with_capacity(w * h * 3);
-    for p in &buf {
-        data.extend_from_slice(&[p.r as u16, p.g as u16, p.b as u16]);
-    }
-    Ok(RgbImage {
-        width: w,
-        height: h,
-        bit_depth: 8,
-        data,
+    let pixels = pixels
+        .reinterpret_bytes(format)
+        .map_err(|_| Error::InvalidData("invalid PNG sample layout"))?;
+    Ok(match origin {
+        Some(origin) => pixels.with_origin(origin),
+        None => pixels,
     })
-}
-
-/// Read a PNG at its own bit depth (`cli` feature, zenpng): an 8-bit file decodes to
-/// `bit_depth` 8 as in [`read_png_rgb8`], a 16-bit file to `bit_depth` 16 — the reference's
-/// `read_png` does the same (`uint16` -> `bit_depth` 16). Paletted and <16-bit PNGs still
-/// decode to 8-bit RGB; alpha is dropped.
-#[cfg(feature = "cli")]
-pub fn read_png_rgb(bytes: &[u8]) -> Result<RgbImage> {
-    let info = zenpng::probe(bytes).map_err(|e| Error::InvalidArgument(png_err(e)))?;
-    if info.bit_depth != 16 {
-        return read_png_rgb8(bytes);
-    }
-    let (w, h) = (info.width as usize, info.height as usize);
-    if w == 0 || h == 0 {
-        return Err(Error::InvalidArgument("empty PNG"));
-    }
-    let mut buf = alloc::vec![rgb::Rgb { r: 0u16, g: 0, b: 0 }; w * h];
-    zenpng::PngDecoderConfig::new()
-        .decode_into_rgb16(bytes, imgref::ImgRefMut::new(&mut buf, w, h))
-        .map_err(|e| Error::InvalidArgument(png_err(e)))?;
-    let mut data = Vec::with_capacity(w * h * 3);
-    for p in &buf {
-        data.extend_from_slice(&[p.r, p.g, p.b]);
-    }
-    Ok(RgbImage {
-        width: w,
-        height: h,
-        bit_depth: 16,
-        data,
-    })
-}
-
-#[cfg(feature = "cli")]
-fn png_err<E>(_e: E) -> &'static str {
-    "the input is not a readable PNG"
 }
 
 /// `common_modules.py::compress`: the hyper-decoder and the context model region by region,

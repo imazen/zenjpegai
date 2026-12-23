@@ -13,7 +13,7 @@ use zenjpegai::mans::AnsTables;
 use zenjpegai::model::{self, CommonModel, ModelSource};
 use zenjpegai::nn::fast::Engine;
 use zenjpegai::tensor::Tensor;
-use zenjpegai::{Picture, RgbImage, YuvImage};
+use zenjpegai::zenpixels::ImageBuf;
 
 use crate::context::GpuContext;
 use crate::error::{GpuError, Result};
@@ -89,7 +89,7 @@ pub enum GpuOut {
     /// `zenjpegai::decoder::output::finish` runs on the CPU) and stage the packed `u16`
     /// samples — half the bytes of the `f32` planes. Streams the GPU conversion does not cover
     /// (post-filters, coded chroma ≠ source, custom transform) fall back to `Planes`.
-    /// `GpuDecoder::finish_picture` reads the result; `finish` keeps working too (it re-copies
+    /// `GpuDecoder::finish_image` reads the result; `finish` keeps working too (it re-copies
     /// the planes into the staging buffer itself).
     Quantized,
 }
@@ -449,7 +449,7 @@ impl GpuDecoder {
     /// the CPU decoder does them (RGB, or YUV planes for streams coded that way; 8 or 10 bit).
     /// Also returns the synthesised planes before the post-filters (for parity measurements) and
     /// the timing with `gpu_ns` filled in.
-    pub async fn finish(&self, decoded: GpuDecoded) -> Result<(Picture, Planes, Timing)> {
+    pub async fn finish(&self, decoded: GpuDecoded) -> Result<(ImageBuf, Planes, Timing)> {
         self.finish_stop(decoded, &enough::Unstoppable).await
     }
 
@@ -459,15 +459,32 @@ impl GpuDecoder {
         &self,
         mut decoded: GpuDecoded,
         stop: &dyn enough::Stop,
-    ) -> Result<(Picture, Planes, Timing)> {
+    ) -> Result<(ImageBuf, Planes, Timing)> {
+        let synthesized = self.readback_planes(&mut decoded, stop).await?;
+        let picture = self.output_planes(&decoded, synthesized.clone(), stop)?;
+        Ok((picture, synthesized, decoded.picture.timing))
+    }
+
+    async fn readback_planes(
+        &self,
+        decoded: &mut GpuDecoded,
+        stop: &dyn enough::Stop,
+    ) -> Result<Planes> {
         stop.check().map_err(zenjpegai::Error::from)?;
-        let hdr = &decoded.headers.picture;
         let rec = decoded.picture.read_planes().await?;
         stop.check().map_err(zenjpegai::Error::from)?;
-        let synthesized = to_planes(hdr, &rec)?;
-        drop(rec);
-        let planes = if decoded.headers.tools.any_post_filter() {
-            let fctx = FilterContext {
+        to_planes(&decoded.headers.picture, &rec)
+    }
+
+    fn output_planes(
+        &self,
+        decoded: &GpuDecoded,
+        mut planes: Planes,
+        stop: &dyn enough::Stop,
+    ) -> Result<ImageBuf> {
+        let hdr = &decoded.headers.picture;
+        if decoded.headers.tools.any_post_filter() {
+            let context = FilterContext {
                 eng: &self.engine,
                 hdr,
                 tools: &decoded.headers.tools,
@@ -477,111 +494,69 @@ impl GpuDecoder {
                 icci_nets: &self.icci_nets,
                 stop,
             };
-            filters::apply(&fctx, synthesized.clone())?
-        } else {
-            synthesized.clone()
-        };
-        Ok((
-            output::finish(hdr, &planes)?,
-            synthesized,
-            decoded.picture.timing,
-        ))
+            planes = filters::apply(&context, planes)?;
+        }
+        Ok(output::finish_image(
+            self.engine.parallel,
+            hdr,
+            &decoded.headers.rendering,
+            planes,
+            None,
+        )?)
     }
 
-    /// [`finish`](Self::finish) for a decode staged with [`GpuOut::Quantized`]: the picture was
-    /// converted to its output format on the GPU, so this maps the packed `u16` buffer (half
-    /// the `f32` planes' bytes) instead of the planes. When the decode had to fall back to
-    /// `Planes` (post-filters, chroma resampling, custom transform) this runs the CPU path.
-    /// Does not return the pre-filter planes — use [`finish`](Self::finish) for those.
-    pub async fn finish_picture(&self, decoded: GpuDecoded) -> Result<(Picture, Timing)> {
-        self.finish_picture_stop(decoded, &enough::Unstoppable)
-            .await
+    /// Read back an image using on-device quantization when the decode staged it.
+    pub async fn finish_image(&self, decoded: GpuDecoded) -> Result<(ImageBuf, Timing)> {
+        self.finish_image_with(decoded, &enough::Unstoppable).await
     }
 
-    /// [`finish_picture`](Self::finish_picture) with cooperative cancellation.
-    pub async fn finish_picture_stop(
+    /// [`Self::finish_image`] with cooperative cancellation.
+    pub async fn finish_image_with(
         &self,
         mut decoded: GpuDecoded,
         stop: &dyn enough::Stop,
-    ) -> Result<(Picture, Timing)> {
+    ) -> Result<(ImageBuf, Timing)> {
         stop.check().map_err(zenjpegai::Error::from)?;
-        if decoded.picture.staged_output().is_some() {
-            let (spec, data) = decoded.picture.read_output().await?;
-            let picture = match spec.mode {
-                1 => Picture::Rgb(RgbImage {
-                    width: spec.out_w as usize,
-                    height: spec.out_h as usize,
-                    bit_depth: spec.bit_depth,
-                    data,
-                }),
-                _ => {
-                    let (ny, nc) = (spec.n_y as usize, spec.n_c as usize);
-                    Picture::Yuv(YuvImage {
-                        width: spec.out_w as usize,
-                        height: spec.out_h as usize,
-                        chroma_width: spec.cw as usize,
-                        chroma_height: spec.ch as usize,
-                        bit_depth: spec.bit_depth,
-                        y: data[..ny].to_vec(),
-                        u: data[ny..ny + nc].to_vec(),
-                        v: data[ny + nc..ny + 2 * nc].to_vec(),
-                    })
-                }
-            };
-            return Ok((picture, decoded.picture.timing));
-        }
-        let (picture, _, timing) = self.finish_stop(decoded, stop).await?;
-        Ok((picture, timing))
+        let image = if decoded.picture.staged_output().is_some() {
+            let (_, samples) = decoded.picture.read_output().await?;
+            stop.check().map_err(zenjpegai::Error::from)?;
+            output::image_from_quantized(
+                &decoded.headers.picture,
+                &decoded.headers.rendering,
+                samples,
+            )?
+        } else {
+            let planes = self.readback_planes(&mut decoded, stop).await?;
+            self.output_planes(&decoded, planes, stop)?
+        };
+        Ok((image, decoded.picture.timing))
     }
 
-    /// Codestream to whatever it holds (RGB or YUV planes), like `Decoder::decode_picture`.
-    /// Converts to the output format on the GPU where it can ([`GpuOut::Quantized`]) and reads
-    /// back the packed samples; other streams read the `f32` planes and finish on the CPU.
-    pub async fn decode_picture_async(&self, stream: &[u8]) -> Result<Picture> {
-        self.decode_picture_stop(stream, &enough::Unstoppable).await
+    /// Decode to packed RGB or planar YUV, preserving the codestream's rendering information.
+    pub async fn decode_image_async(&self, stream: &[u8]) -> Result<ImageBuf> {
+        self.decode_image_with_async(stream, &enough::Unstoppable)
+            .await
     }
 
-    /// [`decode_picture_async`](Self::decode_picture_async) with cooperative cancellation: the
-    /// `stop` token the CPU decoder takes, checked between the CPU stages, before the synthesis
-    /// submit and before the readback.
-    pub async fn decode_picture_stop(
+    /// [`Self::decode_image_async`] with cooperative cancellation.
+    pub async fn decode_image_with_async(
         &self,
         stream: &[u8],
         stop: &dyn enough::Stop,
-    ) -> Result<Picture> {
+    ) -> Result<ImageBuf> {
         let decoded = self.decode_to_gpu_stop(stream, GpuOut::Quantized, stop)?;
-        Ok(self.finish_picture_stop(decoded, stop).await?.0)
+        Ok(self.finish_image_with(decoded, stop).await?.0)
     }
 
-    /// Codestream to interleaved RGB with cooperative cancellation.
-    pub async fn decode_stop(&self, stream: &[u8], stop: &dyn enough::Stop) -> Result<RgbImage> {
-        match self.decode_picture_stop(stream, stop).await? {
-            Picture::Rgb(image) => Ok(image),
-            Picture::Yuv(_) => Err(GpuError::Unsupported(
-                "the stream decodes to YUV planes: use decode_picture_stop",
-            )),
-        }
-    }
-
-    /// Codestream to interleaved RGB.
-    pub async fn decode_async(&self, stream: &[u8]) -> Result<RgbImage> {
-        match self.decode_picture_async(stream).await? {
-            Picture::Rgb(image) => Ok(image),
-            Picture::Yuv(_) => Err(GpuError::Unsupported(
-                "the stream decodes to YUV planes: use decode_picture_async",
-            )),
-        }
-    }
-
-    /// Blocking [`decode_async`](Self::decode_async).
+    /// Blocking [`Self::decode_image_async`].
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn decode(&self, stream: &[u8]) -> Result<RgbImage> {
-        pollster::block_on(self.decode_async(stream))
+    pub fn decode_image(&self, stream: &[u8]) -> Result<ImageBuf> {
+        pollster::block_on(self.decode_image_async(stream))
     }
 
-    /// Blocking [`decode_stop`](Self::decode_stop).
+    /// Blocking [`Self::decode_image_with_async`].
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn decode_with(&self, stream: &[u8], stop: &dyn enough::Stop) -> Result<RgbImage> {
-        pollster::block_on(self.decode_stop(stream, stop))
+    pub fn decode_image_with(&self, stream: &[u8], stop: &dyn enough::Stop) -> Result<ImageBuf> {
+        pollster::block_on(self.decode_image_with_async(stream, stop))
     }
 }

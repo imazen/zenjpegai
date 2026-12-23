@@ -1,5 +1,5 @@
 //! Encode→decode roundtrips across the source-format matrix. The sources are
-//! synthetic `SourceImage`s — no reference vectors needed, only the model
+//! synthetic zenpixels images — no reference vectors needed, only the model
 //! checkpoints (`ref_root()/models`, the same `ZENJPEGAI_REF` the other
 //! reference tests use). Each case encodes at a fixed model/operating point and
 //! decodes back, asserting the output format matches the source's
@@ -8,9 +8,11 @@
 
 mod common;
 
+use common::pixels::{image_codes, rgb_fixture, sample_codes};
 use common::ref_root;
-use zenjpegai::encoder::{EncodeParams, SourceImage};
-use zenjpegai::{Decoder, Encoder, Picture, RgbImage, YuvImage};
+use zenjpegai::encoder::{EncodeParams, read_yuv};
+use zenjpegai::{Decoder, Encoder};
+use zenpixels::{ImageBuf, PlaneRole};
 
 fn models() -> std::path::PathBuf {
     ref_root().join("models")
@@ -27,51 +29,72 @@ fn plane(len: usize, bit_depth: u8, seed: usize) -> Vec<u16> {
 }
 
 /// A planar YUV source at `w×h`, subsampling `s`, bit depth `bd`.
-fn yuv(w: usize, h: usize, s: (u8, u8), bd: u8) -> SourceImage {
+fn yuv(w: usize, h: usize, s: (u8, u8), bd: u8) -> ImageBuf {
     let (cw, ch) = (w.div_ceil(s.1 as usize), h.div_ceil(s.0 as usize));
-    SourceImage::Yuv(YuvImage {
-        width: w,
-        height: h,
-        chroma_width: cw,
-        chroma_height: ch,
-        bit_depth: bd,
-        y: plane(w * h, bd, 1),
-        u: plane(cw * ch, bd, 2),
-        v: plane(cw * ch, bd, 3),
-    })
+    let codes = [
+        plane(w * h, bd, 1),
+        plane(cw * ch, bd, 2),
+        plane(cw * ch, bd, 3),
+    ]
+    .concat();
+    let raw: Vec<u8> = if bd == 8 {
+        codes.into_iter().map(|v| v as u8).collect()
+    } else {
+        codes.into_iter().flat_map(u16::to_le_bytes).collect()
+    };
+    let chroma = match s {
+        (1, 1) => 444,
+        (1, 2) => 422,
+        (2, 2) => 420,
+        _ => panic!("unexpected subsampling"),
+    };
+    ImageBuf::from_primary(
+        read_yuv(&format!("synthetic_{w}x{h}_{chroma}_{bd}bit.yuv"), &raw).unwrap(),
+    )
 }
 
-fn rgb(w: usize, h: usize, bd: u8) -> SourceImage {
-    SourceImage::Rgb(RgbImage {
-        width: w,
-        height: h,
-        bit_depth: bd,
-        data: plane(w * h * 3, bd, 4),
-    })
+fn rgb(w: usize, h: usize, bd: u8) -> ImageBuf {
+    ImageBuf::from_primary(rgb_fixture(w as u32, h as u32, bd, plane(w * h * 3, bd, 4)))
 }
 
-fn roundtrip(src: SourceImage, params: EncodeParams) -> Picture {
+fn roundtrip(src: ImageBuf, params: EncodeParams) -> ImageBuf {
     let stream = Encoder::new(models())
-        .encode(src, params)
+        .encode_image(src.as_view(), params)
         .expect("encode failed");
     Decoder::new(models())
-        .decode_picture(&stream)
+        .decode_image(&stream)
         .expect("decode failed")
 }
 
-fn assert_yuv(pic: &Picture, w: usize, h: usize, s: (u8, u8), bd: u8) {
-    let Picture::Yuv(y) = pic else {
-        panic!("expected Picture::Yuv, got Picture::Rgb");
-    };
-    assert_eq!((y.width, y.height), (w, h));
-    assert_eq!(
-        (y.chroma_width, y.chroma_height),
-        (w.div_ceil(s.1 as usize), h.div_ceil(s.0 as usize)),
-        "decoded chroma plane size must match the source subsampling"
-    );
-    assert_eq!(y.bit_depth, bd);
-    assert_eq!(y.y.len(), w * h);
-    assert_eq!(y.u.len(), y.chroma_width * y.chroma_height);
+fn assert_yuv(pic: &ImageBuf, w: usize, h: usize, s: (u8, u8), bd: u8) {
+    let view = pic
+        .as_view()
+        .primary()
+        .into_planar()
+        .expect("expected planar YUV");
+    assert_eq!((pic.width() as usize, pic.height() as usize), (w, h));
+    for (role, dims) in [
+        (PlaneRole::Y, (w, h)),
+        (
+            PlaneRole::Cb,
+            (w.div_ceil(s.1 as usize), h.div_ceil(s.0 as usize)),
+        ),
+        (
+            PlaneRole::Cr,
+            (w.div_ceil(s.1 as usize), h.div_ceil(s.0 as usize)),
+        ),
+    ] {
+        let plane = view.plane_by_role(role).unwrap();
+        assert_eq!((plane.width() as usize, plane.height() as usize), dims);
+        assert_eq!(
+            plane.format().packing().code_bits(plane.format().sample()),
+            bd
+        );
+        assert_eq!(
+            sample_codes(plane.format().sample(), plane.rows()).len(),
+            dims.0 * dims.1
+        );
+    }
 }
 
 /// Every YUV source subsampling × both bit depths, even and odd dimensions.
@@ -87,18 +110,14 @@ fn yuv_sources_roundtrip_at_source_format() {
     }
 }
 
-/// 8-bit RGB sources decode back to `Picture::Rgb` (`colour_transform_idx = 1`).
-/// A 16-bit RGB source encodes `bit_depth_idc = 4` (upstream `read_png` accepts
-/// it) but the decoder rejects it — `assert image_data_bits_idx in [0, 1]` is
-/// upstream's own check; our `InvalidData` mirrors it.
+/// 8-bit RGB sources decode to packed RGB (`colour_transform_idx = 1`).
 #[test]
 fn rgb_sources_roundtrip_to_rgb() {
     let pic = roundtrip(rgb(96, 72, 8), EncodeParams::default());
-    let Picture::Rgb(r) = pic else {
-        panic!("expected Picture::Rgb for an RGB source");
-    };
-    assert_eq!((r.width, r.height), (96, 72));
-    assert_eq!(r.data.len(), 96 * 72 * 3);
+    let pixels = pic.as_view().primary().into_packed().unwrap();
+    assert_eq!(pixels.size(), (96, 72));
+    assert_eq!(pixels.format().layout().effective_bits(), 8);
+    assert_eq!(image_codes(&pic).len(), 96 * 72 * 3);
 }
 
 #[test]
@@ -109,15 +128,14 @@ fn native_padded_rgb10_encodes_the_same_codes() {
     };
 
     let (w, h) = (97, 65);
-    let SourceImage::Rgb(legacy) = rgb(w, h, 10) else {
-        unreachable!()
-    };
+    let tight = rgb(w, h, 10);
+    let codes = image_codes(&tight);
     let padded_width = w + 3;
     let stride = padded_width * 3;
     let mut padded = vec![0xffff; stride * h];
     for (out, input) in padded
         .chunks_exact_mut(stride)
-        .zip(legacy.data.chunks_exact(w * 3))
+        .zip(codes.chunks_exact(w * 3))
     {
         for (out, &code) in out.iter_mut().zip(input) {
             *out = code | 0xfc00;
@@ -133,7 +151,7 @@ fn native_padded_rgb10_encodes_the_same_codes() {
         .unwrap();
     let encoder = Encoder::new(models());
     let params = EncodeParams::default();
-    let expected = encoder.encode(&legacy, params).unwrap();
+    let expected = encoder.encode_image(tight.as_view(), params).unwrap();
     let image = ImageView::from_primary(view);
     let stream = encoder.encode_image(image.clone(), params).unwrap();
     assert_eq!(stream, expected);
@@ -158,11 +176,12 @@ fn native_padded_rgb10_encodes_the_same_codes() {
     assert_eq!(
         quality_stream,
         encoder
-            .encode_with_quality_map(&legacy, params, &map)
+            .encode_image_report(tight.as_view(), params, Some(&map), &enough::Unstoppable)
             .unwrap()
+            .0
     );
 
-    let expected = decoder.decode(&expected).unwrap();
+    let expected = decoder.decode_image(&expected).unwrap();
     let decoded = decoder.decode_image(&stream).unwrap();
     let pixels = decoded.as_view().primary().into_packed().unwrap();
     assert_eq!(pixels.format().layout(), layout);
@@ -174,7 +193,7 @@ fn native_padded_rgb10_encodes_the_same_codes() {
             .copied()
             .map(u16::from_ne_bytes)
     });
-    assert!(samples.eq(expected.data));
+    assert!(samples.eq(image_codes(&expected)));
 }
 
 #[test]
@@ -184,10 +203,9 @@ fn native_padded_planar_preserves_roles_and_subsampling() {
     };
 
     let (w, h) = (97, 65);
-    let SourceImage::Yuv(legacy) = yuv(w, h, (2, 2), 8) else {
-        unreachable!()
-    };
-    let (cw, ch) = (legacy.chroma_width, legacy.chroma_height);
+    let tight = yuv(w, h, (2, 2), 8);
+    let tight_planes = tight.as_view().primary().into_planar().unwrap();
+    let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
     let padded = |data: &[u16], width: usize, pad: usize| {
         let mut out = Vec::new();
         for row in data.chunks_exact(width) {
@@ -196,10 +214,12 @@ fn native_padded_planar_preserves_roles_and_subsampling() {
         }
         out
     };
+    let [y, cb, cr] = [PlaneRole::Y, PlaneRole::Cb, PlaneRole::Cr]
+        .map(|role| tight_planes.plane_by_role(role).unwrap());
     let (y, cb, cr) = (
-        padded(&legacy.y, w, 3),
-        padded(&legacy.u, cw, 2),
-        padded(&legacy.v, cw, 7),
+        padded(&sample_codes(y.format().sample(), y.rows()), w, 3),
+        padded(&sample_codes(cb.format().sample(), cb.rows()), cw, 2),
+        padded(&sample_codes(cr.format().sample(), cr.rows()), cw, 7),
     );
     let plane = |data, width, height, pad, role, div| {
         PlaneView::from_samples_strided(
@@ -224,7 +244,7 @@ fn native_padded_planar_preserves_roles_and_subsampling() {
 
     let encoder = Encoder::new(models());
     let params = EncodeParams::default();
-    let expected = encoder.encode(legacy, params).unwrap();
+    let expected = encoder.encode_image(tight.as_view(), params).unwrap();
     let stream = encoder
         .encode_image(ImageView::from_primary(view), params)
         .unwrap();
@@ -233,14 +253,15 @@ fn native_padded_planar_preserves_roles_and_subsampling() {
     let decoder = Decoder::new(models());
     let picture = decoder.decode_image(&stream).unwrap();
     let planar = picture.as_view().primary().into_planar().unwrap();
-    let Picture::Yuv(expected) = decoder.decode_picture(&stream).unwrap() else {
-        unreachable!()
-    };
-    for (role, values, dims, subsampling) in [
-        (PlaneRole::Y, expected.y, (w, h), (1, 1)),
-        (PlaneRole::Cb, expected.u, (cw, ch), (2, 2)),
-        (PlaneRole::Cr, expected.v, (cw, ch), (2, 2)),
+    let tight_picture = decoder.decode_image(&expected).unwrap();
+    let reference = tight_picture.as_view().primary().into_planar().unwrap();
+    for (role, dims, subsampling) in [
+        (PlaneRole::Y, (w, h), (1, 1)),
+        (PlaneRole::Cb, (cw, ch), (2, 2)),
+        (PlaneRole::Cr, (cw, ch), (2, 2)),
     ] {
+        let expected_plane = reference.plane_by_role(role).unwrap();
+        let values = sample_codes(expected_plane.format().sample(), expected_plane.rows());
         let plane = planar.plane_by_role(role).unwrap();
         assert_eq!((plane.width() as usize, plane.height() as usize), dims);
         assert_eq!(plane.format().subsampling_divisors(), subsampling);
@@ -249,18 +270,52 @@ fn native_padded_planar_preserves_roles_and_subsampling() {
     }
 }
 
-/// The upstream asymmetry documented above: 16-bit sources encode
-/// (`bit_depth_idc = 4`) but no decoder — ours or the reference's — accepts a
-/// depth outside `BIT_DEPTHS[0..2]`.
+/// Preserve the reference wire capability through the explicit latent encoder.
 #[test]
 fn rgb16_encodes_but_decoders_reject() {
-    let stream = Encoder::new(models())
-        .encode(rgb(96, 72, 16), EncodeParams::default())
-        .expect("16-bit RGB encode should succeed (upstream accepts it)");
+    use zenjpegai::encoder::{LATENT_DOWNSCALE, SourceMeta};
+    use zenjpegai::header::{ColourTransform, LATENT_CHANNELS, RenderingInfo};
+    use zenjpegai::tensor::Tensor;
+
+    let (width, height) = (96usize, 72usize);
+    let params = EncodeParams::default();
+    let meta = SourceMeta::resolve(1, 1, 16, ColourTransform::Bt709, None, None).unwrap();
+    let [luma, chroma] = [0, 1].map(|i| {
+        Tensor::<f32>::zeros(
+            LATENT_CHANNELS[i],
+            (height >> i).div_ceil(LATENT_DOWNSCALE[i]),
+            (width >> i).div_ceil(LATENT_DOWNSCALE[i]),
+        )
+        .unwrap()
+    });
+    let (stream, _) = Encoder::new(models())
+        .encode_latents_with(
+            [&luma, &chroma],
+            None,
+            width,
+            height,
+            &meta,
+            &RenderingInfo::default(),
+            params,
+            None,
+        )
+        .expect("the reference latent path can write a 16-bit stream");
     let err = Decoder::new(models())
-        .decode_picture(&stream)
+        .decode_image(&stream)
         .expect_err("16-bit streams must be rejected, matching upstream's assert");
     assert!(format!("{err:?}").contains("8 and 10"));
+}
+
+#[test]
+fn rgb16_image_encode_rejects_before_opening_models() {
+    let input = rgb(96, 72, 16);
+    let err = Encoder::new(ref_root().join("nonexistent-model-directory"))
+        .encode_image(input.as_view(), EncodeParams::default())
+        .unwrap_err();
+    assert_eq!(
+        *err.error(),
+        zenjpegai::Error::Unsupported("JPEG AI image encoding supports 8- and 10-bit samples")
+    );
 }
 
 /// A 4:4:4 source coded at 4:2:0 (`c_ver`/`c_hor` overrides) decodes back in
@@ -284,8 +339,8 @@ fn rejected_coded_formats_error() {
     let enc = Encoder::new(models());
     // 4:2:2 source coded 4:2:0 — upstream `NotImplementedError`.
     assert!(
-        enc.encode(
-            yuv(64, 64, (1, 2), 8),
+        enc.encode_image(
+            yuv(64, 64, (1, 2), 8).as_view(),
             EncodeParams {
                 c_ver: Some(2),
                 c_hor: Some(2),
@@ -296,8 +351,8 @@ fn rejected_coded_formats_error() {
     );
     // Coded chroma finer than the source (4:2:0 source at 4:4:4).
     assert!(
-        enc.encode(
-            yuv(64, 64, (2, 2), 8),
+        enc.encode_image(
+            yuv(64, 64, (2, 2), 8).as_view(),
             EncodeParams {
                 c_ver: Some(1),
                 c_hor: Some(1),
@@ -402,20 +457,24 @@ fn experimental_roundtrip() {
     assert_yuv(&pic, 176, 176, (1, 1), 8);
 }
 
-/// `encode_to_bpp` — the bitrate matcher's trial encodes land on a stream that
+/// `encode_image_to_bpp` — the bitrate matcher's trial encodes land on a stream that
 /// still decodes to the source format.
 #[test]
 fn rate_matched_roundtrip() {
     let (stream, _match) = Encoder::new(models())
-        .encode_to_bpp(yuv(96, 64, (1, 1), 8), 0.5, EncodeParams::default())
+        .encode_image_to_bpp(
+            yuv(96, 64, (1, 1), 8).as_view(),
+            0.5,
+            EncodeParams::default(),
+        )
         .expect("rate-matched encode failed");
     let pic = Decoder::new(models())
-        .decode_picture(&stream)
+        .decode_image(&stream)
         .expect("rate-matched decode failed");
     assert_yuv(&pic, 96, 64, (1, 1), 8);
 }
 
-/// `encode_with_quality_map` — a spatially varying quantisation map (one `qp`
+/// `encode_image_report` — a spatially varying quantisation map (one `qp`
 /// per latent position) still produces a stream that decodes to the source
 /// format.
 #[test]
@@ -430,11 +489,17 @@ fn quality_map_roundtrip() {
     )
     .expect("qp map");
     let qm = zenjpegai::tools::qualmap::QualityMap::from_qp(&qp).expect("quality map");
-    let stream = Encoder::new(models())
-        .encode_with_quality_map(yuv(w, h, (1, 1), 8), EncodeParams::default(), &qm)
+    let (stream, context, _) = Encoder::new(models())
+        .encode_image_report(
+            yuv(w, h, (1, 1), 8).as_view(),
+            EncodeParams::default(),
+            Some(&qm),
+            &enough::Unstoppable,
+        )
         .expect("quality-map encode failed");
+    assert!(context.is_none());
     let pic = Decoder::new(models())
-        .decode_picture(&stream)
+        .decode_image(&stream)
         .expect("quality-map decode failed");
     assert_yuv(&pic, w, h, (1, 1), 8);
 }
@@ -451,7 +516,7 @@ fn approximate_precision_roundtrip() {
     assert_yuv(&pic, 96, 64, (1, 1), 8);
 }
 
-/// `SourceImage::read_yuv` — the `extract_info` filename convention drives the
+/// `read_yuv` — the `extract_info` filename convention drives the
 /// parsed format (`<w>x<h>_<chroma>_<bit>bit`), then the planar source
 /// roundtrips.
 #[test]
@@ -462,8 +527,7 @@ fn read_yuv_source_roundtrip() {
     data.extend(plane(cw * ch, 8, 2));
     data.extend(plane(cw * ch, 8, 3));
     let bytes: Vec<u8> = data.iter().map(|&s| s as u8).collect();
-    let src =
-        SourceImage::read_yuv("synthetic_96x64_420_8bit.yuv", &bytes).expect("read_yuv failed");
-    let pic = roundtrip(src, EncodeParams::default());
+    let src = read_yuv("synthetic_96x64_420_8bit.yuv", &bytes).expect("read_yuv failed");
+    let pic = roundtrip(ImageBuf::from_primary(src), EncodeParams::default());
     assert_yuv(&pic, w, h, (2, 2), 8);
 }

@@ -4,7 +4,7 @@
 mod common;
 
 use zenjpegai::container::{Codestream, CodestreamWriter, Marker};
-use zenjpegai::{Decoder, EncodeParams, Encoder, Picture, QualityMap, RgbImage, YuvImage};
+use zenjpegai::{Decoder, EncodeParams, Encoder, QualityMap};
 use zenpixels::{
     AlphaMode, BitPacking, ChromaSiting, Cicp, ColorSpace, ContentLightLevel, DiffuseWhite,
     HdrMetadata, HlgMode, HlgRendering, ImageView, MasteringDisplay, MatrixCoefficients, PixelBuf,
@@ -95,16 +95,14 @@ fn padded_rgb10_writes_pq_and_hlg_and_preserves_signal_codes() {
     let encoder = Encoder::new(&models);
     let decoder = Decoder::new(&models);
     let (w, h) = (97, 65);
-    let rgb = RgbImage {
-        width: w,
-        height: h,
-        bit_depth: 10,
-        data: signal(w * h * 3, 0),
-    };
+    let input = signal(w * h * 3, 0);
+    let rgb = common::pixels::rgb_fixture(w as u32, h as u32, 10, input.clone());
     let params = EncodeParams::default();
-    let untagged = encoder.encode(&rgb, params).unwrap();
-    let expected = decoder.decode(&untagged).unwrap();
-    assert!(expected.data.iter().any(|&code| {
+    let untagged = encoder
+        .encode_image(common::pixels::rgb_input(&rgb), params)
+        .unwrap();
+    let expected = common::pixels::image_codes(&decoder.decode_image(&untagged).unwrap());
+    assert!(expected.iter().any(|&code| {
         let code = u32::from(code);
         ((code * 255 + 511) / 1023 * 1023 + 127) / 255 != code
     }));
@@ -114,14 +112,10 @@ fn padded_rgb10_writes_pq_and_hlg_and_preserves_signal_codes() {
         (Transfer::Hlg(HlgMode::Scene), 18, SignalRange::Narrow, 0x20),
     ] {
         let format = rgb10(color(transfer, range));
-        let buf = PixelBuf::from_samples(
-            pad_rows(&rgb.data, w * 3, 9),
-            w as u32 + 3,
-            h as u32,
-            &format,
-        )
-        .unwrap()
-        .with_hdr(hdr());
+        let buf =
+            PixelBuf::from_samples(pad_rows(&input, w * 3, 9), w as u32 + 3, h as u32, &format)
+                .unwrap()
+                .with_hdr(hdr());
         let pixels = buf
             .crop_view(PixelRect::new(0, 0, w as u32, h as u32))
             .unwrap();
@@ -141,7 +135,7 @@ fn padded_rgb10_writes_pq_and_hlg_and_preserves_signal_codes() {
             output.origin().unwrap().cicp(),
             Some(Cicp::new(9, code, 0, flags == 0xa0))
         );
-        assert_eq!(codes(output.rows()), expected.data);
+        assert_eq!(codes(output.rows()), expected);
     }
 }
 
@@ -152,26 +146,19 @@ fn padded_yuv10_preserves_pq_and_hlg_matrix_range_and_siting() {
     let decoder = Decoder::new(&models);
     let (w, h) = (97usize, 65usize);
     let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
-    let yuv = YuvImage {
-        width: w,
-        height: h,
-        chroma_width: cw,
-        chroma_height: ch,
-        bit_depth: 10,
-        y: signal(w * h, 0),
-        u: signal(cw * ch, 1),
-        v: signal(cw * ch, 2),
-    };
+    let (y, u, v) = (signal(w * h, 0), signal(cw * ch, 1), signal(cw * ch, 2));
+    let raw: Vec<u8> = [&y, &u, &v]
+        .into_iter()
+        .flat_map(|codes| codes.iter().copied().flat_map(u16::to_le_bytes))
+        .collect();
+    let yuv = zenjpegai::encoder::read_yuv("test_97x65_420_10bit.yuv", &raw).unwrap();
     let params = EncodeParams::default();
-    let untagged = encoder.encode(&yuv, params).unwrap();
-    let Picture::Yuv(expected) = decoder.decode_picture(&untagged).unwrap() else {
-        panic!("expected YUV");
-    };
-    let (y, u, v) = (
-        pad_rows(&yuv.y, w, 1),
-        pad_rows(&yuv.u, cw, 4),
-        pad_rows(&yuv.v, cw, 3),
-    );
+    let untagged = encoder
+        .encode_image(ImageView::from_primary(yuv.as_view()), params)
+        .unwrap();
+    let expected_image = decoder.decode_image(&untagged).unwrap();
+    let expected = expected_image.as_view().primary().into_planar().unwrap();
+    let (y, u, v) = (pad_rows(&y, w, 1), pad_rows(&u, cw, 4), pad_rows(&v, cw, 3));
     let plane = |data, width, height, pad, role, div| {
         PlaneView::from_samples_strided(
             data,
@@ -243,15 +230,18 @@ fn padded_yuv10_preserves_pq_and_hlg_matrix_range_and_siting() {
             output.origin().unwrap().cicp(),
             Some(Cicp::new(9, code, 9, flags == 0xd0))
         );
-        for (role, dims, reference) in [
-            (PlaneRole::Y, (w, h), &expected.y),
-            (PlaneRole::Cb, (cw, ch), &expected.u),
-            (PlaneRole::Cr, (cw, ch), &expected.v),
+        for (role, dims) in [
+            (PlaneRole::Y, (w, h)),
+            (PlaneRole::Cb, (cw, ch)),
+            (PlaneRole::Cr, (cw, ch)),
         ] {
             let plane = output.plane_by_role(role).unwrap();
             assert_eq!((plane.width() as usize, plane.height() as usize), dims);
             assert_eq!(plane.format().packing(), BitPacking::U10_LSB);
-            assert_eq!(&codes(plane.rows()), reference);
+            assert_eq!(
+                codes(plane.rows()),
+                codes(expected.plane_by_role(role).unwrap().rows())
+            );
         }
 
         let map =
@@ -277,12 +267,11 @@ fn padded_yuv10_preserves_pq_and_hlg_matrix_range_and_siting() {
         let (image, stats) = decoder
             .decode_image_stats(&mapped, cap, None, &enough::Unstoppable)
             .unwrap();
-        let (Picture::Yuv(reference), _) = decoder
-            .decode_picture_stats_progressive(&mapped, cap)
-            .unwrap()
-        else {
-            panic!("expected progressive YUV");
-        };
+        let reference = Decoder::new(&models)
+            .max_channels(cap[0], cap[1])
+            .decode_image(&mapped)
+            .unwrap();
+        let reference = reference.as_view().primary().into_planar().unwrap();
         let progressive = image.as_view().primary().into_planar().unwrap();
         assert_eq!(progressive.color(), output.color());
         assert_eq!(progressive.origin(), output.origin());
@@ -294,11 +283,8 @@ fn padded_yuv10_preserves_pq_and_hlg_matrix_range_and_siting() {
         );
         assert_eq!(progressive.chroma_siting(), output.chroma_siting());
         assert!(!stats.total.is_zero());
-        for (role, samples) in [
-            (PlaneRole::Y, reference.y),
-            (PlaneRole::Cb, reference.u),
-            (PlaneRole::Cr, reference.v),
-        ] {
+        for role in [PlaneRole::Y, PlaneRole::Cb, PlaneRole::Cr] {
+            let samples = codes(reference.plane_by_role(role).unwrap().rows());
             let plane = progressive.plane_by_role(role).unwrap();
             assert_eq!(plane.format().packing(), BitPacking::U10_LSB);
             assert_eq!(codes(plane.rows()), samples);
@@ -362,16 +348,15 @@ fn external_hdr_context_restores_reference_white_and_hlg_display_conditions() {
         let (progressive, stats) = progressive_decoder
             .decode_image_stats(&stream, [Some(8), None], context.as_ref(), stop)
             .unwrap();
-        let (Picture::Rgb(expected), _) = decoder
-            .decode_picture_stats_progressive(&stream, [Some(8), Some(6)])
-            .unwrap()
-        else {
-            panic!("expected progressive RGB");
-        };
+        let expected = Decoder::new(&models)
+            .max_channels(Some(8), Some(6))
+            .decode_image(&stream)
+            .unwrap();
+        let expected = common::pixels::image_codes(&expected);
         let progressive = progressive.as_view().primary().into_packed().unwrap();
         assert_eq!(progressive.format(), restored.format());
         assert_eq!(progressive.origin(), restored.origin());
-        assert_eq!(codes(progressive.rows()), expected.data);
+        assert_eq!(codes(progressive.rows()), expected);
         assert!(!progressive.rows().eq(restored.rows()));
         assert!(!stats.total.is_zero());
         let wrong = color(raw_transfer, SignalRange::Narrow);

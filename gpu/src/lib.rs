@@ -8,6 +8,8 @@
 mod analysis;
 mod context;
 mod decoder;
+// The image encoder blocks on native GPU readback.
+#[cfg(not(target_arch = "wasm32"))]
 mod encoder;
 mod error;
 pub mod kernels;
@@ -19,6 +21,7 @@ mod synthesis;
 pub use analysis::GpuAnalysis;
 pub use context::{ContextOptions, GpuContext};
 pub use decoder::{GpuDecoded, GpuDecoder, GpuOut};
+#[cfg(not(target_arch = "wasm32"))]
 pub use encoder::GpuEncoder;
 pub use error::GpuError;
 pub use present::{Blitter, read_rgba8};

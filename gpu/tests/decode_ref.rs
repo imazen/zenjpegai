@@ -6,6 +6,7 @@
 #![cfg(feature = "gpu-tests")]
 
 mod common;
+use common::pixels::{image_codes, pixel_codes, sample_codes};
 use common::{context_arc, load_dump_f32, max_abs, models_dir, vector_dir};
 use zenjpegai::Decoder;
 use zenjpegai::container::Codestream;
@@ -17,6 +18,7 @@ use zenjpegai::decoder::{decode_entropy_stage, read_headers};
 use zenjpegai::mans::AnsTables;
 use zenjpegai::model::ModelDir;
 use zenjpegai::nn::fast::Engine;
+use zenjpegai::zenpixels::PlaneRole;
 use zenjpegai_gpu::{GpuDecoder, GpuError};
 
 /// Synthesised planes of this crate's CPU engine.
@@ -59,9 +61,10 @@ fn check(name: &str) {
     let dec = GpuDecoder::new(context_arc(), Box::new(ModelDir::new(models_dir())));
     let decoded = dec.decode_to_gpu(&stream).unwrap();
     let (ours, planes, timing) = pollster::block_on(dec.finish(decoded)).unwrap();
-    let zenjpegai::Picture::Rgb(ours) = ours else {
-        panic!("{name}: expected an RGB picture");
-    };
+    assert!(
+        ours.as_view().primary().into_packed().is_some(),
+        "{name}: expected RGB"
+    );
     println!("{name}: {timing:?}");
 
     let mut worst_plane = 0.0f32;
@@ -80,8 +83,8 @@ fn check(name: &str) {
 
     let theirs = quantize(
         &RgbPlanes {
-            width: ours.width,
-            height: ours.height,
+            width: ours.width() as usize,
+            height: ours.height() as usize,
             r: dump["out.a"].clone(),
             g: dump["out.b"].clone(),
             b: dump["out.c"].clone(),
@@ -99,15 +102,16 @@ fn check(name: &str) {
             .unwrap();
         (differing, worst)
     };
-    let (differing, worst) = count(&ours.data, &theirs.data);
+    let ours = image_codes(&ours);
+    let (differing, worst) = count(&ours, &pixel_codes(&theirs));
     assert!(
         worst <= 1,
         "{name}: an 8-bit sample differs from the reference by {worst}"
     );
     assert!(
-        differing * 5000 < ours.data.len(),
+        differing * 5000 < ours.len(),
         "{name}: {differing} of {} 8-bit samples differ from the reference",
-        ours.data.len()
+        ours.len()
     );
 
     // Against this crate's CPU engine (not a gate against the reference, reported for the record).
@@ -124,40 +128,41 @@ fn check(name: &str) {
         vs_cpu < 3e-3,
         "{name}: planes differ from the CPU engine by {vs_cpu:e}"
     );
-    let cpu = Decoder::new(models_dir()).decode(&stream).unwrap();
-    let (cpu_differing, cpu_worst) = count(&ours.data, &cpu.data);
+    let cpu = Decoder::new(models_dir()).decode_image(&stream).unwrap();
+    let (cpu_differing, cpu_worst) = count(&ours, &image_codes(&cpu));
     assert!(
         cpu_worst <= 1,
         "{name}: an 8-bit sample differs from the CPU engine by {cpu_worst}"
     );
     println!(
         "{name}: planes max abs {worst_plane:.3e} vs reference, {vs_cpu:.3e} vs CPU engine; 8-bit samples differing by 1: {differing} vs reference, {cpu_differing} vs CPU engine, of {}",
-        ours.data.len()
+        ours.len()
     );
 
     // `decode` takes the quantized readback (`GpuOut::Quantized`): the BT.709 conversion and
     // rounding ran on the GPU. Its quantisation of the same GPU planes can move a tie by one
     // step vs the CPU output stage — the recorded bound, measured here per stream.
-    let fast = dec.decode(&stream).unwrap();
-    let (q_differing, q_worst) = count(&fast.data, &ours.data);
+    let fast = dec.decode_image(&stream).unwrap();
+    let (q_differing, q_worst) = count(&image_codes(&fast), &ours);
     assert!(
         q_worst <= 1,
         "{name}: a GPU-quantised sample differs from the CPU output by {q_worst}"
     );
     assert!(
-        q_differing * 5000 < ours.data.len(),
+        q_differing * 5000 < ours.len(),
         "{name}: {q_differing} of {} GPU-quantised samples differ from the CPU output",
-        ours.data.len()
+        ours.len()
     );
     println!(
         "{name}: GPU-quantised readback vs CPU output: {q_differing} of {} differ, worst {q_worst}",
-        ours.data.len()
+        ours.len()
     );
 
     // A second decode reuses plans and buffers and must reproduce the first bit for bit.
-    let again = dec.decode(&stream).unwrap();
+    let again = dec.decode_image(&stream).unwrap();
     assert_eq!(
-        again.data, fast.data,
+        image_codes(&again),
+        image_codes(&fast),
         "{name}: warm decode differs from the cold one"
     );
 }
@@ -186,18 +191,12 @@ fn gpu_rgba_presentation_matches_cpu_output() {
     assert!(decoded.presentable_on_gpu());
     let tex = decoded.to_rgba_texture().unwrap();
     let rgba = pollster::block_on(zenjpegai_gpu::read_rgba8(&ctx, &tex)).unwrap();
-    let (zenjpegai::Picture::Rgb(rgb), _, _) = pollster::block_on(dec.finish(decoded)).unwrap()
-    else {
-        panic!("expected an RGB picture");
-    };
-    assert_eq!(rgba.len(), rgb.width * rgb.height * 4);
+    let (rgb, _, _) = pollster::block_on(dec.finish(decoded)).unwrap();
+    assert!(rgb.as_view().primary().into_packed().is_some());
+    assert_eq!(rgba.len(), rgb.width() as usize * rgb.height() as usize * 4);
+    let rgb = image_codes(&rgb);
     let (mut differing, mut worst) = (0usize, 0i32);
-    for (px, want) in rgba
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .zip(rgb.data.as_chunks::<3>().0)
-    {
+    for (px, want) in rgba.as_chunks::<4>().0.iter().zip(rgb.as_chunks::<3>().0) {
         assert_eq!(px[3], 255);
         for c in 0..3 {
             let d = (px[c] as i32 - want[c] as i32).abs();
@@ -207,9 +206,9 @@ fn gpu_rgba_presentation_matches_cpu_output() {
     }
     println!(
         "rgba texture vs CPU output stage: {differing} of {} samples differ, worst {worst}",
-        rgb.data.len()
+        rgb.len()
     );
-    assert!(worst <= 1 && differing * 5000 < rgb.data.len());
+    assert!(worst <= 1 && differing * 5000 < rgb.len());
 
     // Blit onto an offscreen target of the same format: an exact copy.
     let target = ctx.device().create_texture(&wgpu::TextureDescriptor {
@@ -254,47 +253,31 @@ fn gpu_quantized_yuv() {
         // CPU output stage on the GPU planes.
         let (want, _, _) =
             pollster::block_on(dec.finish(dec.decode_to_gpu(&stream).unwrap())).unwrap();
-        let zenjpegai::Picture::Yuv(want) = want else {
-            panic!("{name}: expected a YUV picture");
-        };
-        // The quantized path (`decode_picture` runs `GpuOut::Quantized`).
-        let got = pollster::block_on(dec.decode_picture_async(&stream)).unwrap();
-        let zenjpegai::Picture::Yuv(got) = got else {
-            panic!("{name}: expected a YUV picture");
-        };
-        assert_eq!(
-            (
-                got.width,
-                got.height,
-                got.chroma_width,
-                got.chroma_height,
-                got.bit_depth
-            ),
-            (
-                want.width,
-                want.height,
-                want.chroma_width,
-                want.chroma_height,
-                want.bit_depth
-            ),
-            "{name}: plane dims"
-        );
-        for (key, plane, ours) in [
-            ("out.a", "y", &got.y),
-            ("out.b", "u", &got.u),
-            ("out.c", "v", &got.v),
+        let want = want.as_view().primary().into_planar().unwrap();
+        // The public host decode uses GPU quantization when available.
+        let got = dec.decode_image(&stream).unwrap();
+        let got = got.as_view().primary().into_planar().unwrap();
+        assert_eq!(got.size(), want.size(), "{name}: plane dims");
+        for (key, plane, role) in [
+            ("out.a", "y", PlaneRole::Y),
+            ("out.b", "u", PlaneRole::Cb),
+            ("out.c", "v", PlaneRole::Cr),
         ] {
+            let actual = got.plane_by_role(role).unwrap();
+            let expected = want.plane_by_role(role).unwrap();
+            assert_eq!(
+                (actual.width(), actual.height()),
+                (expected.width(), expected.height())
+            );
+            assert_eq!(actual.format(), expected.format());
+            let ours = sample_codes(actual.format().sample(), actual.rows());
+            let want_plane = sample_codes(expected.format().sample(), expected.rows());
             let theirs = quantize_plane(&dump[key], hdr.bit_depth);
             assert_eq!(theirs.len(), ours.len(), "{name} {plane}: sample count");
             let mut differing = 0usize;
             let mut worst = 0i32;
             let mut vs_cpu = 0usize;
-            let want_plane = match plane {
-                "y" => &want.y,
-                "u" => &want.u,
-                _ => &want.v,
-            };
-            for ((&a, &b), &c) in ours.iter().zip(&theirs).zip(want_plane) {
+            for ((&a, &b), c) in ours.iter().zip(&theirs).zip(want_plane) {
                 differing += (a != b) as usize;
                 worst = worst.max((a as i32 - b as i32).abs());
                 vs_cpu += (a != c) as usize;
@@ -351,7 +334,7 @@ fn stop_cancels_gpu_decode() {
         after: usize::MAX,
         checks: AtomicUsize::new(0),
     };
-    let full = dec.decode_with(&stream, &count).unwrap();
+    let full = dec.decode_image_with(&stream, &count).unwrap();
     let total = count.checks.load(Ordering::Relaxed);
     assert!(total >= 10, "only {total} stop checks in a GPU decode");
     for after in [0, 1, total / 2, total - 1] {
@@ -359,7 +342,7 @@ fn stop_cancels_gpu_decode() {
             after,
             checks: AtomicUsize::new(0),
         };
-        let err = dec.decode_with(&stream, &stop).unwrap_err();
+        let err = dec.decode_image_with(&stream, &stop).unwrap_err();
         assert!(
             matches!(
                 err,
@@ -370,8 +353,8 @@ fn stop_cancels_gpu_decode() {
         assert_eq!(stop.checks.load(Ordering::Relaxed), after + 1);
     }
     assert_eq!(
-        dec.decode(&stream).unwrap(),
-        full,
+        image_codes(&dec.decode_image(&stream).unwrap()),
+        image_codes(&full),
         "decode after a cancellation differs"
     );
 }
@@ -388,7 +371,9 @@ fn gpu_progressive_decode_matches_reference() {
         let dump = load_dump_f32(&sub, &["out.a", "out.b", "out.c"]);
         let dec = GpuDecoder::new(context_arc(), Box::new(ModelDir::new(models_dir())))
             .max_channels(Some(luma), Some(chroma));
-        let img = dec.decode(&stream).unwrap();
+        let img = dec.decode_image(&stream).unwrap();
+        assert!(img.as_view().primary().into_packed().is_some());
+        let img = image_codes(&img);
         let theirs: Vec<Vec<u16>> = ["out.a", "out.b", "out.c"]
             .iter()
             .map(|k| quantize_plane(&dump[*k], 8))
@@ -399,10 +384,9 @@ fn gpu_progressive_decode_matches_reference() {
             .zip(&theirs[2])
             .flat_map(|((&r, &g), &b)| [r, g, b])
             .collect();
-        assert_eq!(img.data.len(), theirs.len());
-        let differing = img.data.iter().zip(&theirs).filter(|(a, b)| a != b).count();
+        assert_eq!(img.len(), theirs.len());
+        let differing = img.iter().zip(&theirs).filter(|(a, b)| a != b).count();
         let worst = img
-            .data
             .iter()
             .zip(&theirs)
             .map(|(a, b)| (*a as i32 - *b as i32).abs())

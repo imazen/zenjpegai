@@ -1,4 +1,4 @@
-//! Fuzz the whole decode path: `Decoder::decode_picture_with` on arbitrary
+//! Fuzz the whole decode path: `Decoder::decode_image_with` on arbitrary
 //! bytes, under tight `Limits` (1 MP, 512 MiB estimate, 1024px sides) with a
 //! cooperative-cancellation token, against in-memory synthetic checkpoints.
 

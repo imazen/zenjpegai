@@ -1,7 +1,7 @@
 //! Per-stage decode timing.
 //!
 //! [`DecodeStats`] is the committed `std`-side API: a flat snapshot of where one decode
-//! spent its wall-clock time, populated by [`crate::Decoder::decode_picture_stats`].
+//! spent its wall-clock time, populated by [`crate::Decoder::decode_image_stats`].
 //! The decoder internals are `no_std`, so they cannot name `Instant`; instead they take a
 //! shared [`Probe`] — a set of atomic nanosecond counters — and feed it [`Tick`]s, which
 //! are monotonic timestamps on `std` builds and no-ops where no clock exists. Parallel
@@ -293,7 +293,7 @@ pub(crate) fn for_each_chunk<T: Send>(
 }
 
 /// Wall-clock breakdown of one [`crate::Decoder`] decode, returned by
-/// [`crate::Decoder::decode_image_stats`] and [`crate::Decoder::decode_picture_stats`].
+/// [`crate::Decoder::decode_image_stats`].
 /// Sections measured inside the parallel
 /// component chains are task wall times: `entropy_body[0]` and `entropy_body[1]` overlap
 /// each other when the pool is in use, so their sum can exceed the `chains` wall time.

@@ -21,9 +21,10 @@ use common::{
 };
 use std::collections::BTreeMap;
 use zenjpegai::container::{Codestream, Marker};
-use zenjpegai::decoder::output::{Picture, finish, quantize_plane};
+use zenjpegai::decoder::output::{finish_image, quantize_plane};
 use zenjpegai::decoder::{Headers, read_headers};
 use zenjpegai::encoder::{EncodeParams, Encoder};
+use zenjpegai::header::RenderingInfo;
 use zenjpegai::header::{OperatingPoint, PictureHeader, ToolHeader};
 use zenjpegai::model::{self, ModelDir, ModelSource};
 use zenjpegai::nn::fast::{Engine, Tier};
@@ -172,18 +173,25 @@ fn samples_pair(
         .iter()
         .map(|k| quantize_plane(&dump[*k].f32(), depth))
         .collect();
-    match finish(hdr, filtered).unwrap() {
-        Picture::Rgb(img) => (
-            img.data,
-            theirs[0]
-                .iter()
-                .zip(&theirs[1])
-                .zip(&theirs[2])
-                .flat_map(|((&r, &g), &b)| [r, g, b])
-                .collect(),
-        ),
-        Picture::Yuv(img) => ([img.y, img.u, img.v].concat(), theirs.concat()),
-    }
+    let image = finish_image(
+        false,
+        hdr,
+        &RenderingInfo::default(),
+        filtered.clone(),
+        None,
+    )
+    .unwrap();
+    let expected = if image.as_view().primary().into_packed().is_some() {
+        theirs[0]
+            .iter()
+            .zip(&theirs[1])
+            .zip(&theirs[2])
+            .flat_map(|((&r, &g), &b)| [r, g, b])
+            .collect()
+    } else {
+        theirs.concat()
+    };
+    (common::pixels::image_codes(&image), expected)
 }
 
 /// The decode_ref vectors (the macro list there) plus the forced-4:2:0 eICCI stream, whose
@@ -572,12 +580,12 @@ fn f16_vs_f32_on_synthetic_sources() {
         "source\top\tbpp_target\tstream_bytes\tmodel\tdiffering\tsamples\tmax_abs\tpsnr_db\tmax_d_yhat\tmax_d_plane"
     );
     for img in synthetic::all() {
-        let src = zenjpegai::decoder::output::RgbImage {
-            width: img.width,
-            height: img.height,
-            bit_depth: 8,
-            data: img.rgb.iter().map(|&b| b as u16).collect(),
-        };
+        let src = common::pixels::rgb_fixture(
+            img.width as u32,
+            img.height as u32,
+            8,
+            img.rgb.iter().copied().map(u16::from).collect(),
+        );
         for (op, bpp) in [
             (OperatingPoint::Bop, 0.12),
             (OperatingPoint::Bop, 0.25),
@@ -587,8 +595,8 @@ fn f16_vs_f32_on_synthetic_sources() {
             (OperatingPoint::Hop, 0.5),
         ] {
             let (stream, _) = enc
-                .encode_to_bpp(
-                    &src,
+                .encode_image_to_bpp(
+                    common::pixels::rgb_input(&src),
                     bpp,
                     EncodeParams {
                         op,
@@ -602,16 +610,32 @@ fn f16_vs_f32_on_synthetic_sources() {
             let bundle = bundles.get(id, sop, Scheme::F16);
             let (_, d16) = decode_staged(bundle, &stream, &eng);
             let (a32, a16) = (
-                finish(&hdr, &d32.filtered).unwrap(),
-                finish(&hdr, &d16.filtered).unwrap(),
+                finish_image(
+                    false,
+                    &hdr,
+                    &RenderingInfo::default(),
+                    d32.filtered.clone(),
+                    None,
+                )
+                .unwrap(),
+                finish_image(
+                    false,
+                    &hdr,
+                    &RenderingInfo::default(),
+                    d16.filtered.clone(),
+                    None,
+                )
+                .unwrap(),
             );
-            let (s32, s16) = match (a32, a16) {
-                (Picture::Rgb(x), Picture::Rgb(y)) => (x.data, y.data),
-                (Picture::Yuv(x), Picture::Yuv(y)) => {
-                    ([x.y, x.u, x.v].concat(), [y.y, y.u, y.v].concat())
-                }
-                _ => panic!("mixed output kinds"),
-            };
+            assert_eq!(
+                a32.as_view().primary().into_packed().is_some(),
+                a16.as_view().primary().into_packed().is_some(),
+                "mixed output kinds"
+            );
+            let (s32, s16) = (
+                common::pixels::image_codes(&a32),
+                common::pixels::image_codes(&a16),
+            );
             assert_eq!(s32.len(), s16.len());
             let differing = s32.iter().zip(&s16).filter(|(a, b)| a != b).count();
             let max_abs = s32

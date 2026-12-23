@@ -146,3 +146,6 @@ pub fn load_dump_f32(
     }
     out
 }
+
+#[path = "../../../tests/common/pixels.rs"]
+pub mod pixels;

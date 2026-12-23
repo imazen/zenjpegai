@@ -19,8 +19,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use wasm_bindgen::prelude::*;
-use zenjpegai::Picture;
 use zenjpegai::nn::fast::{Engine, Tier};
+use zenjpegai::zenpixels::ImageSignalView;
 use zenjpegai_gpu::{Blitter, ContextOptions, GpuContext, GpuDecoder, GpuError, GpuOut, Timing};
 
 use crate::{decode_cpu_opts, js_err, rgb_to_rgba, set, set_rgba, state};
@@ -240,17 +240,17 @@ async fn decode_on_gpu(
         // Post-filters / subsampled chroma / 10 bit: read the planes back once and finish
         // exactly as the CPU decoder does.
         let t = now_ms();
-        let (picture, _planes, timing) = g.decoder.finish(decoded).await?;
+        let (picture, timing) = g.decoder.finish_image(decoded).await?;
         ph.finish_ms = now_ms() - t;
         let gpu_ns = timing.gpu_ns;
-        let Picture::Rgb(img) = picture else {
+        let ImageSignalView::Packed(img) = picture.as_view().primary() else {
             return Err(GpuError::Unsupported(
                 "the stream decodes to YUV planes, not RGB",
             ));
         };
-        set(&out, "width", img.width as u32);
-        set(&out, "height", img.height as u32);
-        set_rgba(&out, &rgb_to_rgba(&img));
+        set(&out, "width", img.width());
+        set(&out, "height", img.height());
+        set_rgba(&out, &rgb_to_rgba(img));
         set_timing(&out, &timing, gpu_ns, ph);
     }
     set(&out, "path", "gpu");

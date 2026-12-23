@@ -282,3 +282,17 @@ fn load_dump_files(
     }
     out
 }
+
+pub mod pixels;
+
+/// These reference encoder fixtures supply code values with the default untagged RDI.
+#[cfg(feature = "cli")]
+pub fn reference_rgb8(png: &[u8]) -> zenjpegai::zenpixels::PixelBuf {
+    use zenjpegai::zenpixels::{AlphaMode, ColorSpace, SampleLayout};
+
+    let pixels = zenjpegai::encoder::read_png(png).unwrap();
+    assert_eq!(pixels.format().layout(), SampleLayout::RGB8);
+    pixels
+        .relabel_color(ColorSpace::untagged(3, AlphaMode::None))
+        .unwrap()
+}

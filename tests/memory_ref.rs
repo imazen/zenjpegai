@@ -12,7 +12,7 @@ use std::thread;
 use std::time::Duration;
 
 use common::{ref_root, vector_dir, vectors_root};
-use zenjpegai::encoder::{EncodeParams, Encoder, read_png_rgb8};
+use zenjpegai::encoder::{EncodeParams, Encoder};
 use zenjpegai::header::OperatingPoint;
 use zenjpegai::{BudgetPolicy, Decoder, Error, MemoryBudget, estimate_encode_memory};
 
@@ -43,7 +43,7 @@ fn measured(
         let decoder = Decoder::new(ref_root().join("models"));
         let e = decoder.estimate_memory(&stream).unwrap();
         let (_picture, report) = decoder
-            .decode_picture_report(&stream, &enough::Unstoppable)
+            .decode_image_report(&stream, None, &enough::Unstoppable)
             .unwrap();
         reports.push(report);
         est = Some(e);
@@ -121,7 +121,7 @@ fn estimate_covers_tracked_peak_every_vector() {
             continue;
         };
         let (_p, r) = decoder
-            .decode_picture_report(&stream, &enough::Unstoppable)
+            .decode_image_report(&stream, None, &enough::Unstoppable)
             .unwrap_or_else(|e| panic!("{name}: estimate parsed but decode failed: {e:?}"));
         if r.tracked_peak_bytes > est.live_bytes {
             violations.push(format!(
@@ -207,7 +207,7 @@ fn budget_serialises_concurrent_decodes() {
     for _ in 0..4 {
         let (d, s, done) = (decoder.clone(), stream.clone(), done.clone());
         handles.push(thread::spawn(move || {
-            d.decode_picture(&s).unwrap();
+            d.decode_image(&s).unwrap();
             done.fetch_add(1, Ordering::Relaxed);
         }));
     }
@@ -232,7 +232,7 @@ fn budget_fail_fast_decode() {
     let _grant = budget
         .acquire(est.live_bytes, &enough::Unstoppable)
         .unwrap();
-    match decoder.decode_picture(&stream) {
+    match decoder.decode_image(&stream) {
         Err(e) => assert!(
             matches!(e.error(), Error::ResourceBusy(_)),
             "expected ResourceBusy, got {e:?}"
@@ -240,7 +240,7 @@ fn budget_fail_fast_decode() {
         Ok(_) => panic!("decode ran while its budget was fully granted"),
     }
     drop(_grant);
-    decoder.decode_picture(&stream).unwrap();
+    decoder.decode_image(&stream).unwrap();
 }
 
 /// The tracked peak of a rate-matched encode stays under `estimate_encode_memory`, like the
@@ -251,21 +251,23 @@ fn estimate_covers_tracked_peak_encode() {
     let _s = SERIAL.lock().unwrap();
     let image = "00030_TE_560x888_8bit_sRGB.png";
     let path = ref_root().join("data/test").join(image);
-    let picture = read_png_rgb8(&std::fs::read(&path).unwrap()).unwrap();
-    let (w, h) = (picture.width as u64, picture.height as u64);
+    let picture = common::reference_rgb8(&std::fs::read(&path).unwrap());
+    let (w, h) = (u64::from(picture.width()), u64::from(picture.height()));
     let encoder = Encoder::new(ref_root().join("models"));
 
     // Fixed-model encode.
-    let (stream, r) = encoder
-        .encode_report(
-            picture.clone(),
+    let (stream, context, r) = encoder
+        .encode_image_report(
+            common::pixels::rgb_input(&picture),
             EncodeParams {
                 op: OperatingPoint::Bop,
                 ..Default::default()
             },
+            None,
             &enough::Unstoppable,
         )
         .unwrap();
+    assert!(context.is_none());
     let est = estimate_encode_memory(w, h, OperatingPoint::Bop, false);
     assert!(r.tracked_peak_bytes > 0);
     assert!(
@@ -278,8 +280,8 @@ fn estimate_covers_tracked_peak_encode() {
     // Rate-matched encode (`encode_to_bpp` keeps the source + several trial streams alive).
     let watch = zenjpegai::MemoryWatch::new();
     let (stream2, _m) = encoder
-        .encode_to_bpp(
-            &picture,
+        .encode_image_to_bpp(
+            common::pixels::rgb_input(&picture),
             0.5,
             EncodeParams {
                 op: OperatingPoint::Bop,
@@ -306,7 +308,7 @@ fn budget_shared_by_decoder_and_encoder() {
     let path = ref_root()
         .join("data/test")
         .join("00030_TE_560x888_8bit_sRGB.png");
-    let picture = read_png_rgb8(&std::fs::read(&path).unwrap()).unwrap();
+    let picture = common::reference_rgb8(&std::fs::read(&path).unwrap());
     let decoder = Decoder::new(ref_root().join("models"));
     let encoder = Encoder::new(ref_root().join("models"));
     // Sized to the bigger of the two estimates: each job fits alone, but not together.
@@ -324,15 +326,15 @@ fn budget_shared_by_decoder_and_encoder() {
         .unwrap();
     assert!(matches!(
         decoder
-            .decode_picture(&stream)
+            .decode_image(&stream)
             .as_ref()
             .map_err(|e| e.error()),
         Err(Error::ResourceBusy(_))
     ));
     assert!(matches!(
         encoder
-            .encode(
-                &picture,
+            .encode_image(
+                common::pixels::rgb_input(&picture),
                 EncodeParams {
                     op: OperatingPoint::Bop,
                     ..Default::default()
@@ -343,10 +345,10 @@ fn budget_shared_by_decoder_and_encoder() {
         Err(Error::ResourceBusy(_))
     ));
     drop(_grant);
-    decoder.decode_picture(&stream).unwrap();
+    decoder.decode_image(&stream).unwrap();
     encoder
-        .encode(
-            &picture,
+        .encode_image(
+            common::pixels::rgb_input(&picture),
             EncodeParams {
                 op: OperatingPoint::Bop,
                 ..Default::default()

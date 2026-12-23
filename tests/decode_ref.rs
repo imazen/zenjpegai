@@ -13,13 +13,13 @@
 mod common;
 use common::{icci_header_from_dump, load_dump, load_fixed_decoder_dump, ref_root, vector_dir};
 use zenjpegai::container::{Codestream, Marker};
-use zenjpegai::decoder::output::{Picture, finish, quantize_plane, to_source_format};
+use zenjpegai::decoder::output::{finish_image, quantize_plane, to_source_format};
 use zenjpegai::decoder::reconstruct::{
     Planes, post_process_latent, reconstruct_latent, synthesize,
 };
 use zenjpegai::decoder::{Headers, decode_entropy_stage, read_headers};
 use zenjpegai::filters::FilterContext;
-use zenjpegai::header::{PictureHeader, ToolHeader};
+use zenjpegai::header::{PictureHeader, RenderingInfo, ToolHeader};
 use zenjpegai::mans::AnsTables;
 use zenjpegai::model::ModelDir;
 use zenjpegai::nn::fast::{Engine, Tier};
@@ -106,13 +106,10 @@ fn check(name: &str) {
 
     // The one-call API must produce exactly the same samples.
     let decoder = zenjpegai::Decoder::new(ref_root().join("models"));
-    let api: Vec<u16> = match decoder.decode_picture(&stream).unwrap() {
-        Picture::Rgb(img) => img.data,
-        Picture::Yuv(img) => [img.y, img.u, img.v].concat(),
-    };
+    let api = common::pixels::image_codes(&decoder.decode_image(&stream).unwrap());
     assert!(
         api == ours,
-        "{name}: Decoder::decode_picture differs from the staged decode"
+        "{name}: Decoder::decode_image differs from the staged decode"
     );
 }
 
@@ -230,17 +227,24 @@ fn check_dump(
         .iter()
         .map(|k| quantize_plane(&dump[*k].f32(), depth))
         .collect();
-    let (ours, theirs): (Vec<u16>, Vec<u16>) = match finish(hdr, &d.filtered).unwrap() {
-        Picture::Rgb(img) => {
-            let t = theirs[0]
-                .iter()
-                .zip(&theirs[1])
-                .zip(&theirs[2])
-                .flat_map(|((&r, &g), &b)| [r, g, b])
-                .collect();
-            (img.data, t)
-        }
-        Picture::Yuv(img) => ([img.y, img.u, img.v].concat(), theirs.concat()),
+    let image = finish_image(
+        false,
+        hdr,
+        &RenderingInfo::default(),
+        d.filtered.clone(),
+        None,
+    )
+    .unwrap();
+    let ours = common::pixels::image_codes(&image);
+    let theirs: Vec<u16> = if image.as_view().primary().into_packed().is_some() {
+        theirs[0]
+            .iter()
+            .zip(&theirs[1])
+            .zip(&theirs[2])
+            .flat_map(|((&r, &g), &b)| [r, g, b])
+            .collect()
+    } else {
+        theirs.concat()
     };
     assert_eq!(ours.len(), theirs.len(), "{name}: sample count");
     let differing = ours.iter().zip(&theirs).filter(|(a, b)| a != b).count();
@@ -323,9 +327,9 @@ fn progressive_decode_matches_reference() {
         let dump = load_dump(&sub);
         let decoder = zenjpegai::Decoder::new(ref_root().join("models"))
             .max_channels(Some(luma), Some(chroma));
-        let Picture::Rgb(img) = decoder.decode_picture(&stream).unwrap() else {
-            panic!("RGB stream");
-        };
+        let image = decoder.decode_image(&stream).unwrap();
+        assert!(image.as_view().primary().into_packed().is_some());
+        let img = common::pixels::image_codes(&image);
         let theirs: Vec<Vec<u16>> = ["out.a", "out.b", "out.c"]
             .iter()
             .map(|k| quantize_plane(&dump[*k].f32(), 8))
@@ -336,9 +340,8 @@ fn progressive_decode_matches_reference() {
             .zip(&theirs[2])
             .flat_map(|((&r, &g), &b)| [r, g, b])
             .collect();
-        let differing = img.data.iter().zip(&theirs).filter(|(a, b)| a != b).count();
+        let differing = img.iter().zip(&theirs).filter(|(a, b)| a != b).count();
         let worst = img
-            .data
             .iter()
             .zip(&theirs)
             .map(|(a, b)| (*a as i32 - *b as i32).abs())
@@ -440,10 +443,7 @@ fn serial_and_pooled_decoders_agree_bit_for_bit() {
                 ref_root().join("models"),
                 Engine::with(Tier::detect(), parallel),
             );
-            match dec.decode_picture(&stream).unwrap() {
-                Picture::Rgb(img) => img.data,
-                Picture::Yuv(img) => [img.y, img.u, img.v].concat(),
-            }
+            common::pixels::image_codes(&dec.decode_image(&stream).unwrap())
         };
         assert_eq!(samples(false), samples(true), "{name}");
     }

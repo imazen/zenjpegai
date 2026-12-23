@@ -43,7 +43,7 @@ construction, and say so in `PORTING.md`.
   sized the staging buffer `t.len4() * 4` bytes, but `len4()` is the vec4 count
   (`h*w*c4`), 16 bytes each → the HWC4→planar unpack overran a quarter-size
   buffer. Fixed to `*16`. New `gpu/tests/encoder.rs::gpu_encode_matches_cpu_encode`
-  verifies `GpuEncoder::encode` ≈ `Encoder::encode` within the gpu-analysis
+  verifies `GpuEncoder::encode_image` ≈ `Encoder::encode_image` within the gpu-analysis
   tolerance. **GPU verification is NOT fully hardware-gated:** llvmpipe
   (`ZENJPEGAI_GPU_ALLOW_SOFTWARE=1 ZENJPEGAI_REF=… ZENJPEGAI_VECTORS=…`) runs the
   whole `gpu-tests` suite — `analysis_matches_cpu` (f32 `3e-4`, f16 `1e-3`/`2e-2`
@@ -457,8 +457,8 @@ Next high-value (unstarted):
   `GpuAnalysis` + `gpu/src/encoder.rs` `GpuEncoder`; the `pad` WGSL
   kernel + `Graph::pad` give the structural replicate-pad; `Loader`/
   `ResAu`/`Tam`/`Cab`/`ResidualBlock`/`TransformerBlock` promoted to
-  `pub(crate)` in `synthesis.rs`). `encode(SourceImage, params)` mirrors
-  `Encoder::encode`: GPU analysis -> CPU `encode_latents` (the parity
+  `pub(crate)` in `synthesis.rs`). `encode_image(image, params)` mirrors
+  `Encoder::encode_image`: GPU analysis -> CPU `encode_latents` (the parity
   seam); produces a valid, not bit-identical, codestream (~1e-4 latent
   gap like the reference tolerates). Single-tile pictures run the
   whole-picture shared-graph analysis; multi-tile pictures run

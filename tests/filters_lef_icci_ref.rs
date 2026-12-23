@@ -345,19 +345,17 @@ fn decoder_api_on_filter_streams() {
         let dir = vector_dir(name);
         let stream = std::fs::read(dir.join("stream.bits")).unwrap();
         let dump = load_dump(&dir);
-        let ours = dec.decode(&stream).unwrap();
-        assert_eq!(ours, dec.decode(&stream).unwrap(), "{name}: second decode");
+        let ours = common::pixels::image_codes(&dec.decode_image(&stream).unwrap());
+        assert_eq!(
+            ours,
+            common::pixels::image_codes(&dec.decode_image(&stream).unwrap()),
+            "{name}: second decode"
+        );
         let [r, g, b] = ["out.a", "out.b", "out.c"].map(|k| quantize_plane(&dump[k].f32(), 8));
         let theirs: Vec<u16> = (0..r.len()).flat_map(|i| [r[i], g[i], b[i]]).collect();
-        assert_eq!(ours.data.len(), theirs.len(), "{name}");
-        let differing = ours
-            .data
-            .iter()
-            .zip(&theirs)
-            .filter(|(a, b)| a != b)
-            .count();
+        assert_eq!(ours.len(), theirs.len(), "{name}");
+        let differing = ours.iter().zip(&theirs).filter(|(a, b)| a != b).count();
         let worst = ours
-            .data
             .iter()
             .zip(&theirs)
             .map(|(a, b)| (*a as i32 - *b as i32).abs())

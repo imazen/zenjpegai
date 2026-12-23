@@ -56,9 +56,16 @@ let stream = encoder.encode_image(image.as_view(), zenjpegai::EncodeParams::defa
 ```
 
 `decode_image` returns a zenpixels `ImageBuf` with interleaved RGB or separate Y, Cb
-and Cr planes. Eight-bit codes use `u8`. Ten-bit codes use the low bits of native-endian
-`u16`. These APIs work with the default features. The optional `zencodec` adapter uses
+and Cr planes. The image encoder and decoder support 8-bit codes in `u8` and 10-bit
+codes in the low bits of native-endian `u16`. The optional `zencodec` adapter uses
 the same packed RGB path. Untagged input stays untagged.
+
+For raw planar sources, `encoder::read_yuv` returns a zenpixels `PlanarBuf`. The
+`cli` feature also provides `encoder::read_png` for packed input. It recovers 10-bit
+RGB from a 16-bit PNG with an explicit 10-bit `sBIT` declaration. The CLI writes
+10-bit RGB output to 16-bit PNG with that declaration and the stream’s color and HDR
+metadata. PNG color descriptions outside the image encoder’s supported signaling are
+rejected. Raw `.yuv` files carry geometry in their filename and cannot carry RDI.
 
 #### HDR
 
@@ -82,7 +89,8 @@ rendering context.
 Use `Encoder::encode_image_report` to encode a borrowed image with an optional
 `QualityMap` and get the codestream, any external HDR context, and peak tracked
 memory. Build a map with `QualityMap::from_indices` or with `QualityMap::from_roi_rects`
-using rectangles in latent coordinates.
+using rectangles in latent coordinates. Use `QualityMap::from_roi_mask` for a
+Gray8 or RGB8 pixel view.
 `Decoder::decode_image_stats` gives you the native image, per-stage times and
 tracked memory. It accepts per-call luma and chroma channel caps for progressive
 decoding and the same optional HDR context.
@@ -102,8 +110,8 @@ the last rows).
 | Pre-flight limits (dimensions, codestream size, estimated heap) checked before any picture-sized allocation | `Limits` / `EncodeLimits` (`Decoder::limits`, `Encoder::limits`; `max_memory_bytes` rejects by estimate) |
 | Heap estimate of one job, from headers alone | `estimate_memory` / `estimate_encode_memory`, `Decoder::estimate_memory`, `Encoder::estimate_memory` → `MemoryEstimate { live_bytes, peak_bytes() }` |
 | Admission control: a shared byte budget several decoders/encoders draw `live_bytes` grants from — FIFO wait, fail-fast (`Error::ResourceBusy`), `allow_oversize` runs one too-big job alone | `MemoryBudget` (`new`, `with_policy(BudgetPolicy::Wait|FailFast)`, `with_max_jobs`, `allow_oversize`, `acquire`, `held`, `jobs`, `waiting`) wired with `Decoder::budget` / `Encoder::budget`; grants release on drop, error or cancel |
-| Cancellation of waits and decodes | `enough::Stop` (`decode_with`, `decode_picture_with`, `BudgetGuard` waiters → `Error::Cancelled`) |
-| Measured heap of one call and of the process | `MemoryReport { tracked_peak_bytes, tracked_live_bytes, pool_bytes }` via `Decoder::memory_report` / `Encoder::memory_report` (cumulative), `decode_picture_report`, `decode_with_report`, `encode_report` (per call), `MemoryWatch` (arbitrary spans) |
+| Cancellation of waits and decodes | `enough::Stop` (`decode_image_with`, `BudgetGuard` waiters → `Error::Cancelled`) |
+| Measured heap of one call and of the process | `MemoryReport { tracked_peak_bytes, tracked_live_bytes, pool_bytes }` via `Decoder::memory_report` / `Encoder::memory_report` (cumulative), `decode_image_report`, `encode_image_report` (per call), `MemoryWatch` (arbitrary spans) |
 | Recycle pool bound and drain | `nn::fast::set_pool_limit` / `pool_limit` (default 24 buffers / 1 GiB), `Decoder::release_buffers` / `Encoder::release_buffers` |
 | GPU working set | `gpu` pool slots are bounded and evict by plan fit (`gpu::plan::Pool`) — no external knob |
 | CLI | `zenjpegai decode|encode --memory-budget <bytes> --memory-report` |
