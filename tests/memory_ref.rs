@@ -147,32 +147,22 @@ fn independent_region_peak_fits_the_estimate_across_worker_counts() {
     let _serial = SERIAL
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let stream =
-        std::fs::read(vector_dir("img01_base_off_indregions_threads8_m2").join("stream.bits"))
-            .unwrap();
-    let models = ref_root().join("models");
+    let name = "img01_base_off_indregions_threads8_m2";
     let pool_limit = zenjpegai::nn::fast::pool_limit();
+    // Both fresh decodes in measured() must run with the recycle pool disabled.
     zenjpegai::nn::fast::set_pool_limit(0);
     let peaks = [1, 2, 3, 4, 8].map(|workers| {
-        rayon::ThreadPoolBuilder::new()
+        let (first, second, estimate) = rayon::ThreadPoolBuilder::new()
             .num_threads(workers)
             .build()
             .unwrap()
-            .install(|| {
-                (0..2)
-                    .map(|_| {
-                        let decoder = Decoder::new(&models);
-                        let estimate = decoder.estimate_memory(&stream)?;
-                        let (_, report) =
-                            decoder.decode_picture_report(&stream, &enough::Unstoppable)?;
-                        Ok((workers, estimate.live_bytes, report.tracked_peak_bytes))
-                    })
-                    .collect::<Result<Vec<_>, whereat::At<Error>>>()
-            })
+            .install(|| measured(name));
+        (workers, estimate.live_bytes, [first, second])
     });
     zenjpegai::nn::fast::set_pool_limit(pool_limit);
-    for samples in peaks {
-        for (workers, estimate, peak) in samples.unwrap() {
+    for (workers, estimate, reports) in peaks {
+        for report in reports {
+            let peak = report.tracked_peak_bytes;
             eprintln!("{workers} workers: estimated {estimate}, tracked {peak}");
             assert!(
                 peak > 0 && peak <= estimate,
