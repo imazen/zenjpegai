@@ -24,6 +24,7 @@
 //
 // Timing schema (the `timings` object returned by decode()/decodeToCanvas(), all ms):
 //   ttr         enqueue -> result on the page clock (wait + worker work + transfer)
+//   enqueuedAt  enqueue timestamp on the caller's performance.now() clock
 //   stream      caller-supplied `opts.streamMs` — the .jai fetch (the pool never fetches)
 //   streamBytes the stream's byte length
 //   wait        waitQueue + waitRuntime + waitModel: everything before this image's own decode
@@ -33,6 +34,8 @@
 //   models      kept alias of waitModel
 //   decode      the wasm decode call itself, minus `present`
 //   present     putting pixels on the canvas (GPU present host time / 2d putImageData)
+//   workerOverhead  dispatch to reply excluding the timed worker phases (including message
+//                   delivery, optional verification, or a failed attempt before a retry)
 //   cpu         entropy+latent stages (always CPU) — GPU path: headers+common+weights+
 //               entropy+latent host ms; CPU path: headers+models+chains wall ms
 //   cpuSynth    CPU path only: synthesis+chroma+filters+output ms (null on the GPU path)
@@ -205,6 +208,7 @@ export class DecoderPool {
         p.reject(err);
       } else {
         msg.queued = p.queuedMs;
+        msg.enqueuedAt = p.enqueuedAt;
         msg.ttr = performance.now() - p.enqueuedAt;
         p.resolve(msg);
       }
@@ -364,7 +368,7 @@ export class DecoderPool {
    * @param {number} [opts.maxPixels] - reject with `err.reason === 'too-large'` when the
    *   header's width*height exceeds it, before any model fetch or decode work.
    * @param {number} [opts.streamMs] - ms the caller spent fetching the stream; echoed back as
-   *   `timings.stream` so `ttr ≈ stream + wait + decode + present` can be displayed.
+   *   `timings.stream` alongside the pool's enqueue-to-result measurement.
    * @returns {Promise<{width:number, height:number, rgba:Uint8ClampedArray, timings:object}>}
    *   `timings` carries the schema documented at the top of this file (`ttr`, `wait`,
    *   `waitQueue`, `waitRuntime`, `waitModel`, `decode`, `present`, `cpu`/`cpuSynth`/`gpuMs`/
@@ -505,6 +509,7 @@ function resultTimings(msg, opts = {}) {
   return {
     ...t,
     queued: waitQueue,
+    enqueuedAt: msg.enqueuedAt,
     ttr: msg.ttr,
     stream: opts.streamMs ?? null,
     streamBytes: opts.streamBytes ?? null,
@@ -512,6 +517,9 @@ function resultTimings(msg, opts = {}) {
     waitRuntime,
     waitModel,
     wait: waitQueue + waitRuntime + waitModel,
+    // Subtract independently measured elapsed intervals. The page and worker clocks can
+    // have different time origins, so their absolute timestamps are never compared.
+    workerOverhead: msg.workerElapsed == null ? null : Math.max(0, msg.ttr - waitQueue - msg.workerElapsed),
   };
 }
 

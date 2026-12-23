@@ -457,13 +457,15 @@ ready at X ms · first model ready at Y ms · first image rendered at Z ms (ttr)
 · present <ms> · threads · cpu` on the CPU path; the GPU path shows `cpu <a> + gpu <b> + xfer
 <c>`. A card's `model` wait is the same number as that model's row in the panel. The decode
 figure's `title` attribute breaks the wasm `DecodeStats` down further (entropy / latent /
-synthesis / output).
+synthesis / output). The card includes `prepare` for work between the stream fetch and pool
+enqueue, and `worker overhead` for time outside the timed worker phases after dispatch.
 
 **`timings` schema** (`pool.decode()`/`decodeToCanvas()` results, all ms, additive):
 
 | field | meaning |
 | --- | --- |
 | `ttr` | enqueue → result on the page clock |
+| `enqueuedAt` | enqueue timestamp on the caller's `performance.now()` clock |
 | `stream` / `streamBytes` | the caller's `.jai` fetch (`opts.streamMs`) and its size |
 | `wait` | `waitQueue + waitRuntime + waitModel` — everything before this image's own decode |
 | `waitQueue` | page-side queue behind OTHER decodes |
@@ -471,6 +473,7 @@ synthesis / output).
 | `waitModel` | model-bundle load inside the worker (≈0 on prefetch/cache hit) |
 | `decode` | the wasm call, minus `present` |
 | `present` | GPU present host time, or 2d `putImageData` |
+| `workerOverhead` | dispatch → reply minus time inside the worker from message receipt to decode or presentation completion (`null` if unreported) |
 | `cpu` | entropy+latent stages — ALWAYS CPU (headers/weights/entropy/latent host ms on the GPU path; headers+models+chains on the CPU path) |
 | `cpuSynth` | CPU path only: synthesis+chroma+filters+output (null on GPU) |
 | `gpuMs` | GPU device ms (null on CPU / without timestamp queries) |
