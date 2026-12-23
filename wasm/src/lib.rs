@@ -210,16 +210,20 @@ pub fn info(stream: &[u8]) -> Result<js_sys::Object, JsError> {
 
 /// Convert a packed JPEG AI output to RGBA bytes for browser ImageData.
 fn rgb_to_rgba(img: PixelView<'_>) -> Vec<u8> {
-    let shift = img.format().layout().effective_bits().saturating_sub(8);
-    let mut rgba = vec![255u8; img.width() as usize * img.height() as usize * 4];
-    let mut pixels = rgba.as_chunks_mut::<4>().0.iter_mut();
+    let layout = img.format().layout();
+    let shift = layout.effective_bits().saturating_sub(8);
+    let width = img.width() as usize;
+    let mut rgba = vec![255u8; width * img.height() as usize * 4];
+    let mut output = rgba.as_chunks_mut::<4>().0;
     for row in img.rows() {
-        if img.format().layout().sample() == SampleType::U8 {
-            for (dst, src) in pixels.by_ref().zip(row.as_chunks::<3>().0) {
+        let (pixels, remaining) = output.split_at_mut(width);
+        output = remaining;
+        if layout.sample() == SampleType::U8 {
+            for (dst, src) in pixels.iter_mut().zip(row.as_chunks::<3>().0) {
                 dst[..3].copy_from_slice(src);
             }
         } else {
-            for (dst, src) in pixels.by_ref().zip(row.as_chunks::<6>().0) {
+            for (dst, src) in pixels.iter_mut().zip(row.as_chunks::<6>().0) {
                 for (out, code) in dst[..3].iter_mut().zip(src.as_chunks::<2>().0) {
                     *out = (u16::from_ne_bytes(*code) >> shift).min(255) as u8;
                 }
@@ -390,4 +394,37 @@ pub fn encode(
         .encoder
         .encode_image(ImageView::from_primary(img), params)
         .map_err(js_err)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zenjpegai::zenpixels::{AlphaMode, BitPacking};
+
+    const RGBA: [u8; 16] = [
+        0, 127, 255, 255, 32, 64, 128, 255, 255, 0, 191, 255, 16, 17, 18, 255,
+    ];
+
+    #[test]
+    fn rgb8_to_rgba_preserves_rows() {
+        let format =
+            PixelFormat::new_const(SampleLayout::RGB8, ColorSpace::untagged(3, AlphaMode::None));
+        let data = [0, 127, 255, 32, 64, 128, 99, 99, 255, 0, 191, 16, 17, 18];
+        let view = PixelView::new(&data, 2, 2, 8, &format).unwrap();
+        assert_eq!(rgb_to_rgba(view), RGBA);
+    }
+
+    #[test]
+    fn rgb10_to_rgba_preserves_rows() {
+        let layout = SampleLayout::RGB16
+            .try_with_packing(BitPacking::lsb(10).unwrap())
+            .unwrap();
+        let format = PixelFormat::new_const(layout, ColorSpace::untagged(3, AlphaMode::None));
+        let data = [
+            0u16, 510, 1023, 128, 256, 512, 99, 99, 1023, 0, 767, 64, 68, 72,
+        ];
+        let bytes: Vec<_> = data.into_iter().flat_map(u16::to_ne_bytes).collect();
+        let view = PixelView::new(&bytes, 2, 2, 16, &format).unwrap();
+        assert_eq!(rgb_to_rgba(view), RGBA);
+    }
 }
