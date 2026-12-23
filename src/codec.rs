@@ -43,7 +43,7 @@
 //! RGB uses the native decoder's unsigned 8-bit or LSB-aligned 10-bit layout. The
 //! buffer carries the RDI color description when present. `ImageInfo::source_color`
 //! preserves the original CICP, including its matrix. The active pixel format
-//! describes the RGB output. Untagged streams use the adapter's sRGB assumption.
+//! describes the RGB output. Streams without CICP have an untagged pixel format.
 //! Header-only probing describes YUV streams, and the RGB output entry points reject them.
 //!
 //! # The encode half
@@ -61,15 +61,12 @@
 //! limits too — the strictest wins), plus `max_output_bytes` applied to the coded stream.
 //! Cancellation goes through the same [`enough`] token the decoder uses.
 //!
-//! Inputs are interleaved RGB, full range, tagged sRGB or untagged. The encoder accepts
-//! 8-bit storage and full-width or LSB-aligned codes in 16-bit storage. The
-//! `RDI` substream this encoder writes is the reference's default (no CICP), so a descriptor
-//! claiming any other colour space — or narrow range — is refused with
-//! [`UnsupportedOperation::PixelFormat`] rather than silently mislabelled; forwarding a
-//! descriptor's CICP into `RDI` is a possible extension. Metadata is dropped, not embedded
-//! (the capabilities declare no ICC/EXIF/XMP carrier), and row-level, pull and animation encode
-//! are rejected: the analysis transform needs the whole picture and the format has no
-//! animation.
+//! Inputs are interleaved RGB with full-range sRGB, 10-bit BT.2020 PQ or HLG, or no color
+//! tag. RDI carries CICP and static HDR metadata supplied on pixels or through
+//! [`EncodeJob::with_unfiltered_metadata`]. Both sources must agree where they overlap.
+//! Reference white and HLG display conditions require the native
+//! [`crate::Encoder::encode_image_with_color_context`] API.
+//! Row-level, pull and animation encodes are unsupported.
 
 use alloc::borrow::Cow;
 use alloc::boxed::Box;
@@ -93,7 +90,10 @@ use zencodec::errors::{
 };
 use zencodec::estimate::{ComputeEnvironment, ImageCharacteristics, ResourceEstimate};
 use zencodec::{ImageFormat, ImageInfo, Metadata, ResourceLimits};
-use zenpixels::{Cicp, ColorOrigin, ColorSpace, ImageView, PixelFormat, PixelView};
+use zenpixels::{
+    AlphaMode, ColorSpace, HlgMode, ImageView, PixelFormat, PixelView, Primaries, SampleLayout,
+    SignalRange, Transfer,
+};
 
 use crate::decoder::Headers;
 use crate::decoder::output::{output_hdr, rendering_cicp, rgb_output_format};
@@ -252,16 +252,50 @@ impl ModelSource for Arc<dyn ModelSource + Send + Sync> {
 // DecoderConfig (Tier 1)
 // ===========================================================================
 
-/// RGB layouts with the adapter's default color space. Signaled color is carried per image.
+const UNTAGGED_RGB: ColorSpace = ColorSpace::untagged(3, AlphaMode::None);
+const PQ10: PixelFormat = PixelFormat::new_const(rgb16_lsb_layout(10), ColorSpace::BT2100_PQ);
+const HLG10: PixelFormat =
+    PixelFormat::new_const(rgb16_lsb_layout(10), ColorSpace::BT2100_HLG_SCENE);
+const PQ10_NARROW: PixelFormat = PixelFormat::new_const(
+    rgb16_lsb_layout(10),
+    ColorSpace::rgb(
+        Primaries::Bt2020,
+        Transfer::Pq,
+        SignalRange::Narrow,
+        AlphaMode::None,
+        None,
+    ),
+);
+const HLG10_NARROW: PixelFormat = PixelFormat::new_const(
+    rgb16_lsb_layout(10),
+    ColorSpace::rgb(
+        Primaries::Bt2020,
+        Transfer::Hlg(HlgMode::Scene),
+        SignalRange::Narrow,
+        AlphaMode::None,
+        None,
+    ),
+);
+
+/// Packed RGB layouts with common native descriptions. OutputInfo carries each stream's format.
 static DECODE_FORMATS: &[PixelFormat] = &[
     PixelFormat::RGB8_SRGB,
     PixelFormat::new_const(rgb16_lsb_layout(10), ColorSpace::SRGB),
+    PixelFormat::new_const(SampleLayout::RGB8, UNTAGGED_RGB),
+    PixelFormat::new_const(rgb16_lsb_layout(10), UNTAGGED_RGB),
+    PQ10,
+    HLG10,
+    PQ10_NARROW,
+    HLG10_NARROW,
 ];
 
 static JPEGAI_DECODE_CAPS: DecodeCapabilities = DecodeCapabilities::new()
     .with_cheap_probe(true)
     .with_stop(true)
     .with_hdr(true)
+    .with_cicp(true)
+    .with_content_light_level(true)
+    .with_mastering_display(true)
     .with_enforces_max_pixels(true)
     .with_enforces_max_memory(true)
     .with_inventory(true);
@@ -488,7 +522,6 @@ impl<'a> DecodeJob<'a> for JpegAiDecodeJob {
             decoder: self.decoder,
             operating_point: self.operating_point,
             info,
-            native_format: output.native_format,
             stop: self.stop,
         })
     }
@@ -528,7 +561,6 @@ pub struct JpegAiDecoder<'a> {
     decoder: Arc<Decoder>,
     operating_point: Option<OperatingPoint>,
     info: ImageInfo,
-    native_format: PixelFormat,
     stop: Option<zencodec::SharedPulse>,
 }
 
@@ -550,15 +582,7 @@ impl Decode for JpegAiDecoder<'_> {
             .decode_image_with(&self.data, stop)
             .map_err(into_codec_error)?;
         let (signal, _) = image.into_parts();
-        let mut pixel_buffer = signal.into_packed().map_err(|_| yuv_output_unsupported())?;
-        if self.info.source_color.cicp.is_none() {
-            pixel_buffer = pixel_buffer
-                .with_format(self.native_format)
-                .map_err(|_| {
-                    At::<CodecError>::from(Error::InvalidData("invalid RGB output layout"))
-                })?
-                .with_origin(ColorOrigin::assumed());
-        }
+        let pixel_buffer = signal.into_packed().map_err(|_| yuv_output_unsupported())?;
 
         Ok(DecodeOutput::new(pixel_buffer, self.info))
     }
@@ -576,8 +600,7 @@ fn rgb_output_info(headers: &Headers) -> Result<OutputInfo, At<CodecError>> {
         }
         ColourTransform::Bt709 => {}
     }
-    let cicp = rendering_cicp(&headers.rendering).unwrap_or(Cicp::SRGB);
-    let format = rgb_output_format(hdr.bit_depth, Some(cicp))?;
+    let format = rgb_output_format(hdr.bit_depth, rendering_cicp(&headers.rendering))?;
     let (width, height) = hdr.display_size();
     Ok(OutputInfo::full_decode(width, height, format))
 }
@@ -605,18 +628,29 @@ fn headers_to_info(headers: &Headers) -> ImageInfo {
 // EncoderConfig (Tier 1) — the encode half of the bridge
 // ===========================================================================
 
-/// Packed RGB inputs in full-width or LSB-aligned storage. The encoder accepts
-/// both the listed full-range sRGB formats and their untagged equivalents.
+/// Packed RGB inputs in full-width or LSB-aligned storage.
 static ENCODE_FORMATS: &[PixelFormat] = &[
     PixelFormat::RGB8_SRGB,
     PixelFormat::RGB16_SRGB,
     PixelFormat::new_const(rgb16_lsb_layout(8), ColorSpace::SRGB),
     PixelFormat::new_const(rgb16_lsb_layout(10), ColorSpace::SRGB),
+    PixelFormat::new_const(SampleLayout::RGB8, UNTAGGED_RGB),
+    PixelFormat::new_const(SampleLayout::RGB16, UNTAGGED_RGB),
+    PixelFormat::new_const(rgb16_lsb_layout(8), UNTAGGED_RGB),
+    PixelFormat::new_const(rgb16_lsb_layout(10), UNTAGGED_RGB),
+    PQ10,
+    HLG10,
+    PQ10_NARROW,
+    HLG10_NARROW,
 ];
 
 static JPEGAI_ENCODE_CAPS: EncodeCapabilities = EncodeCapabilities::new()
     .with_stop(true)
     .with_lossy(true)
+    .with_hdr(true)
+    .with_cicp(true)
+    .with_content_light_level(true)
+    .with_mastering_display(true)
     .with_native_16bit(true)
     .with_enforces_max_pixels(true)
     .with_enforces_max_memory(true)
@@ -779,6 +813,7 @@ impl EncoderConfig for JpegAiEncoderConfig {
             encoder: self.encoder,
             params: self.params,
             target_bpp: self.target_bpp,
+            metadata: Metadata::none(),
             config_limits: self.limits,
             job_limits: None,
             stop: None,
@@ -795,6 +830,7 @@ pub struct JpegAiEncodeJob {
     encoder: Arc<Encoder>,
     params: EncodeParams,
     target_bpp: Option<f64>,
+    metadata: Metadata,
     /// The config's own limits, baked into `encoder` (can't be changed per-job).
     config_limits: EncodeLimits,
     /// A per-job override from [`EncodeJob::with_limits`]: enforced as an independent check
@@ -829,10 +865,11 @@ impl EncodeJob for JpegAiEncodeJob {
         self
     }
 
-    /// The format this port writes carries no ICC/EXIF/XMP (the capabilities declare none),
-    /// so metadata is dropped, not embedded — the "silently skips the rest" half of the
-    /// trait's contract.
-    fn with_unfiltered_metadata(self, _meta: Metadata) -> Self {
+    /// Supply active RGB CICP and optional mastering and light-level metadata.
+    /// The encoder validates these fields alongside the pixel descriptor. ICC,
+    /// EXIF and XMP have no carrier in this codestream.
+    fn with_unfiltered_metadata(mut self, meta: Metadata) -> Self {
+        self.metadata = meta;
         self
     }
 
@@ -848,6 +885,7 @@ impl EncodeJob for JpegAiEncodeJob {
             encoder: self.encoder,
             params: self.params,
             target_bpp: self.target_bpp,
+            metadata: self.metadata,
             limits,
             max_output_bytes,
             stop: self.stop,
@@ -880,6 +918,7 @@ pub struct JpegAiEncoder {
     encoder: Arc<Encoder>,
     params: EncodeParams,
     target_bpp: Option<f64>,
+    metadata: Metadata,
     /// Whichever bounds this encode is judged against: the per-job override if
     /// [`EncodeJob::with_limits`] ran, else the config's own.
     limits: EncodeLimits,
@@ -893,8 +932,18 @@ impl JpegAiEncoder {
         self,
         pixels: PixelView<'_>,
     ) -> core::result::Result<EncodeOutput, At<CodecError>> {
-        crate::pixels::rgb_code_depth(&pixels)
-            .map_err(|_| unsupported_operation(UnsupportedOperation::PixelFormat))?;
+        let pixels = apply_encode_metadata(pixels, &self.metadata)?;
+        crate::encoder::rendering::rgb_rendering(&pixels, None).map_err(|err| match err {
+            Error::Unsupported(_) => CodecError::from_parts(
+                Some("zenjpegai"),
+                ErrorCategory::Request(RequestError::Unsupported(
+                    UnsupportedOperation::PixelFormat,
+                )),
+                Box::new(err),
+            )
+            .start_at(),
+            err => err.into(),
+        })?;
         // The layered per-job limit check; the encoder's own (baked-in) limits are checked
         // again inside `encode_with` / `encode_to_bpp_with`, so the strictest wins.
         self.limits
@@ -940,6 +989,77 @@ impl JpegAiEncoder {
     }
 }
 
+fn apply_encode_metadata<'a>(
+    mut pixels: PixelView<'a>,
+    meta: &Metadata,
+) -> core::result::Result<PixelView<'a>, At<CodecError>> {
+    if meta.diffuse_white.is_some() {
+        return Err(Error::InvalidArgument(
+            "reference white requires encode_image_with_color_context",
+        )
+        .into());
+    }
+    if let Some(cicp) = meta.cicp {
+        if cicp.matrix_coefficients != 0 {
+            return Err(Error::InvalidArgument(
+                "packed RGB metadata requires identity CICP matrix",
+            )
+            .into());
+        }
+        let active = pixels.format().color();
+        if matches!(active, ColorSpace::Untagged { .. }) {
+            let color = crate::decoder::output::output_color(Some(cicp));
+            if color.project_cicp() != Ok(cicp) {
+                return Err(Error::InvalidArgument("unsupported packed RGB CICP metadata").into());
+            }
+            let format = PixelFormat::new(pixels.format().layout(), color)
+                .map_err(|_| Error::InvalidArgument("invalid packed RGB CICP metadata"))?;
+            let origin = pixels.origin().cloned();
+            pixels = pixels
+                .with_format(format)
+                .map_err(|_| Error::InvalidArgument("invalid packed RGB CICP metadata"))?;
+            if let Some(origin) = origin {
+                pixels = pixels.with_origin_owned(origin);
+            }
+        } else {
+            let active_cicp = active.project_cicp().map_err(|_| {
+                Error::InvalidArgument(
+                    "the active RGB color cannot be represented in the codestream",
+                )
+            })?;
+            if active_cicp != cicp {
+                return Err(Error::InvalidArgument(
+                    "CICP metadata conflicts with active RGB color",
+                )
+                .into());
+            }
+        }
+    }
+
+    let mut hdr = pixels.hdr();
+    if let Some(mastering) = meta.mastering_display {
+        if hdr.mastering.is_some_and(|pixel| pixel != mastering) {
+            return Err(
+                Error::InvalidArgument("mastering display conflicts with pixel metadata").into(),
+            );
+        }
+        hdr.mastering = Some(mastering);
+    }
+    if let Some(light) = meta.content_light_level {
+        if hdr.content_light_level.is_some_and(|pixel| pixel != light) {
+            return Err(Error::InvalidArgument(
+                "content light level conflicts with pixel metadata",
+            )
+            .into());
+        }
+        hdr.content_light_level = Some(light);
+    }
+    if meta.mastering_display.is_some() || meta.content_light_level.is_some() {
+        pixels = pixels.with_hdr(hdr);
+    }
+    Ok(pixels)
+}
+
 impl zencodec::encode::Encoder for JpegAiEncoder {
     type Error = At<CodecError>;
 
@@ -955,6 +1075,7 @@ impl zencodec::encode::Encoder for JpegAiEncoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use zenpixels::Cicp;
 
     #[test]
     fn detects_soc_pih() {
@@ -1105,9 +1226,13 @@ mod tests {
             ColorSpace::Untagged { .. }
         ));
         let advertised = JpegAiDecoderConfig::supported_pixel_formats();
-        assert_eq!(advertised.len(), 2);
-        assert_eq!(advertised[0].layout().effective_bits(), 8);
-        assert_eq!(advertised[1].layout(), output.native_format.layout());
+        assert_eq!(advertised.len(), 8);
+        assert!(advertised.contains(&output.native_format));
+        assert!(
+            advertised
+                .iter()
+                .all(|f| matches!(f.layout().effective_bits(), 8 | 10))
+        );
     }
 
     #[test]

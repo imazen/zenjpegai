@@ -16,13 +16,11 @@
 
 use alloc::vec::Vec;
 
-use zenpixels::{
-    ChromaSiting, ColorSpace, ImageSignalView, ImageView, Orientation, PlaneRole, SignalRange,
-};
+use zenpixels::{ColorSpace, ImageSignalView, ImageView, Orientation, PlaneRole};
 
 use crate::decoder::output::{RgbImage, YuvImage};
 use crate::error::{Error, Result};
-use crate::header::ColourTransform;
+use crate::header::{ColourTransform, RenderingInfo};
 use crate::nn::resize_bilinear;
 use crate::pixels::{code_depth, codes, sample_vec};
 use crate::tensor::Tensor;
@@ -83,12 +81,18 @@ impl<'a> Source<'a> {
         }
     }
 
-    pub(crate) fn meta(&self, c_ver: Option<u8>, c_hor: Option<u8>) -> Result<SourceMeta> {
+    pub(crate) fn describe(
+        &self,
+        c_ver: Option<u8>,
+        c_hor: Option<u8>,
+        color_context: Option<&mut Option<ColorSpace>>,
+    ) -> Result<(SourceMeta, RenderingInfo)> {
         match self {
-            Self::Legacy(src) => src.meta(c_ver, c_hor),
+            Self::Legacy(src) => Ok((src.meta(c_ver, c_hor)?, RenderingInfo::default())),
             Self::Native(ImageSignalView::Packed(pixels)) => {
-                let depth = crate::pixels::rgb_code_depth(pixels)?;
-                SourceMeta::resolve(1, 1, depth, ColourTransform::Bt709, c_ver, c_hor)
+                let (depth, rendering) = super::rendering::rgb_rendering(pixels, color_context)?;
+                let meta = SourceMeta::resolve(1, 1, depth, ColourTransform::Bt709, c_ver, c_hor)?;
+                Ok((meta, rendering))
             }
             Self::Native(ImageSignalView::Planar(planar)) => {
                 let planes = yuv_planes(planar)?;
@@ -111,27 +115,22 @@ impl<'a> Source<'a> {
                         "crop origin is not aligned to the chroma grid",
                     ));
                 }
-                if planar.effective_range() == Some(SignalRange::Narrow)
-                    || planar.matrix_coefficients().is_some()
-                    || planar.chroma_siting() != ChromaSiting::Unknown
-                    || planar
-                        .color()
-                        .is_some_and(|c| !matches!(c, ColorSpace::Untagged { .. }))
-                    || planar
-                        .origin()
-                        .is_some_and(|origin| origin.icc().is_some() || origin.cicp().is_some())
-                    || planar.hdr_ref().is_some()
-                {
-                    return Err(Error::Unsupported("YUV color signaling cannot be encoded"));
-                }
-                SourceMeta::resolve(
+                let meta = SourceMeta::resolve(
                     vertical,
                     horizontal,
                     depth,
                     ColourTransform::None,
                     c_ver,
                     c_hor,
-                )
+                )?;
+                let rendering = super::rendering::planar_rendering(
+                    planar,
+                    depth,
+                    horizontal,
+                    vertical,
+                    color_context,
+                )?;
+                Ok((meta, rendering))
             }
         }
     }

@@ -16,6 +16,9 @@ use zenjpegai::header::{Cicp, Clli, RenderingInfo};
 use zenjpegai::model::ModelDir;
 use zenjpegai::nn::fast::Engine;
 use zenjpegai::{EncodeLimits, EncodeParams};
+use zenpixels::{AlphaMode, ColorSpace, PixelFormat, SampleLayout};
+
+const UNTAGGED_RGB: ColorSpace = ColorSpace::untagged(3, AlphaMode::None);
 
 #[test]
 fn decode_matches_the_plain_api_bit_for_bit() {
@@ -42,7 +45,10 @@ fn decode_matches_the_plain_api_bit_for_bit() {
         .decode()
         .unwrap();
     let pixels = output.pixels();
-    assert_eq!(predicted.native_format, zenpixels::PixelFormat::RGB8_SRGB);
+    assert_eq!(
+        predicted.native_format,
+        PixelFormat::new_const(SampleLayout::RGB8, UNTAGGED_RGB)
+    );
     assert_eq!(pixels.format(), &predicted.native_format);
     assert_eq!(pixels.width() as usize, want.width);
     assert_eq!(pixels.height() as usize, want.height);
@@ -63,7 +69,7 @@ fn decode_matches_the_plain_api_bit_for_bit() {
 
 #[test]
 fn rgb10_output_info_matches_cropped_decode_and_signaled_color() {
-    use zenpixels::{BitPacking, Cicp as PixelCicp, ColorSpace, ContentLightLevel, SampleLayout};
+    use zenpixels::{BitPacking, Cicp as PixelCicp, ContentLightLevel};
 
     let encoder = zenjpegai::Encoder::new(ref_root().join("models"));
     let stream = encoder
@@ -150,7 +156,7 @@ fn rgb10_output_info_matches_cropped_decode_and_signaled_color() {
                 pixels.hdr_ref().unwrap().content_light_level
             );
         } else {
-            assert_eq!(pixels.format().color(), &ColorSpace::SRGB);
+            assert_eq!(pixels.format().color(), &UNTAGGED_RGB);
             assert!(JpegAiDecoderConfig::supported_pixel_formats().contains(pixels.format()));
         }
         decoded.push(pixels.rows().flatten().copied().collect::<Vec<_>>());
@@ -185,7 +191,23 @@ fn advertised_rgb_encodings_preserve_the_expected_precision() {
         .map(|f| (f.layout().sample().bits(), f.layout().effective_bits()))
         .collect();
     precision.sort_unstable();
-    assert_eq!(precision, [(8, 8), (16, 8), (16, 10), (16, 16)]);
+    assert_eq!(
+        precision,
+        [
+            (8, 8),
+            (8, 8),
+            (16, 8),
+            (16, 8),
+            (16, 10),
+            (16, 10),
+            (16, 10),
+            (16, 10),
+            (16, 10),
+            (16, 10),
+            (16, 16),
+            (16, 16),
+        ]
+    );
 
     let (width, height) = (64, 64);
     let encoder = zenjpegai::Encoder::new(ref_root().join("models"));
@@ -225,6 +247,28 @@ fn advertised_rgb_encodings_preserve_the_expected_precision() {
             .unwrap()
             .encode(pixels.as_view())
             .unwrap();
+        let expected = if let Ok(tag) = format.color().project_cicp() {
+            let flags = if tag.full_range { 0xa0 } else { 0x20 };
+            let rdi = [
+                0x80,
+                tag.color_primaries,
+                tag.transfer_characteristics,
+                0,
+                flags,
+            ];
+            let mut writer = CodestreamWriter::new();
+            for part in Codestream::parse(&expected).unwrap().substreams {
+                let payload = if part.marker == Marker::Rdi {
+                    &rdi
+                } else {
+                    part.payload
+                };
+                writer.substream(part.marker, payload).unwrap();
+            }
+            writer.finish()
+        } else {
+            expected
+        };
         assert_eq!(output.as_ref(), expected, "{format:?}");
     }
 }
@@ -283,7 +327,7 @@ fn rgb8_slice<'a>(img: &zenjpegai::RgbImage, rgb: &'a [u8]) -> zenpixels::PixelV
         img.width as u32,
         img.height as u32,
         img.width * 3,
-        zenpixels::PixelFormat::RGB8_SRGB,
+        PixelFormat::new_const(SampleLayout::RGB8, UNTAGGED_RGB),
     )
     .unwrap()
 }
@@ -363,7 +407,7 @@ fn encode_16bit_matches_the_plain_api() {
     let mut buf = zenpixels::PixelBuf::new(
         src.width as u32,
         src.height as u32,
-        zenpixels::PixelFormat::RGB16_SRGB,
+        PixelFormat::new_const(SampleLayout::RGB16, UNTAGGED_RGB),
     )
     .unwrap();
     {
@@ -497,8 +541,7 @@ fn encode_config_limits_are_enforced() {
     );
 }
 
-/// Non-RGB / non-full-range / non-sRGB descriptors are refused as `PixelFormat`, never
-/// silently mislabelled (the `RDI` this encoder writes carries no CICP).
+/// Refuse unsupported channel layouts, narrow sRGB and HDR outside 10-bit storage.
 #[test]
 fn encode_refuses_unsupported_descriptors() {
     use zenpixels::PixelFormat;
