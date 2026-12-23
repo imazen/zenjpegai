@@ -310,7 +310,7 @@ pub struct Compressed {
     /// a one-sample placeholder where the caller does not fill it in).
     pub psi: Tensor<f32>,
     /// The reconstructed latent `mu + resi_dq` — identical to what
-    /// [`Mcm::decompress_with`] re-derives, so callers that only need `y_hat`
+    /// [`ContextModel::decompress_with`] re-derives, so callers that only need `y_hat`
     /// can skip the second context-model pass. A one-sample placeholder where
     /// the caller does not fill it in.
     pub y_hat: Tensor<f32>,

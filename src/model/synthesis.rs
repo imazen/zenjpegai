@@ -2,7 +2,7 @@
 //!
 //! Ports `ref/src/codec/components/autoencoder_data/decoder/{sop,bop,hop}_{prim,sec}.py`,
 //! `activations/resau.py` and the residual blocks of `base_layers/conv_layers.py`; the HOP
-//! attention blocks live in [`super::attention`].
+//! attention blocks live in `model::attention`.
 //!
 //! The primary (luma) transform maps `[160, H, W]` to one plane at 16x the resolution. The
 //! secondary (chroma) transform takes the luma latent as side information (`cat(y_hat_luma,

@@ -6,7 +6,7 @@
 //! their own summation order, so bit-exact agreement with it is not achievable; agreement is
 //! measured instead (see `PORTING.md`). What this crate does guarantee is agreement with
 //! *itself*: every implementation of a layer, on every SIMD tier and thread count, produces the
-//! same bits as the plain loops in [`reference`]. That is possible because the contract fixes the
+//! same bits as the plain loops in [`reference`](mod@reference). That is possible because the contract fixes the
 //! floating-point evaluation order of each output element:
 //!
 //! * convolution: `acc = bias; for ic { for ky { for kx { acc = fma(w, x, acc) } } }` over a
@@ -24,7 +24,7 @@
 //! BOP stream: 6.0 s fused; 1.42 s unfused without SIMD; 0.35 s unfused with SIMD128) and relaxed-simd's
 //! `f32x4.relaxed_madd` may or may not fuse depending on the host CPU. So on
 //! `target_arch = "wasm32"` every `fma` above is `w * x + acc` with two roundings ([`fmadd`]),
-//! in [`reference`], the scalar tier and the SIMD128 tier alike. Wasm results are therefore
+//! in [`reference`](mod@reference), the scalar tier and the SIMD128 tier alike. Wasm results are therefore
 //! bit-identical across wasm engines, tiers and thread counts, and differ from native results
 //! by rounding only (measured in `PORTING.md`).
 

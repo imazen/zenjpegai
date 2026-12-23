@@ -105,7 +105,7 @@ pub struct ComponentHeader {
     pub num_chs: u16,
     /// Skip-mode cube flags, `[phase][cube_y][cube_x]` flattened; `None` means all cubes skip.
     pub cube_flags: Option<Vec<bool>>,
-    /// Whether residual variance scaling ([`crate::tools::rvs`]) is enabled for this component.
+    /// Whether residual variance scaling (`tools::rvs`) is enabled for this component.
     pub rvs_enabled: bool,
     /// Channel-wise gain flags (`grfs_channel_flag`), one per coded channel, if enabled.
     pub grfs_channel_flags: Option<Vec<bool>>,

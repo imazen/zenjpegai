@@ -157,7 +157,7 @@ impl Eq for Charge {}
 /// heaptrack peak. Values are process-wide.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MemoryReport {
-    /// Most tracked bytes attributable to the measurement. Per call ([`MemoryWatch`]): the
+    /// Most tracked bytes attributable to the measurement. Per call (`MemoryWatch`): the
     /// peak of `total - baseline` seen during the call — what the call added to the process
     /// heap at most. Cumulative (`memory_report` on the codec): the process's all-time
     /// high-water mark of tracked bytes.

@@ -135,8 +135,8 @@ pub struct Engine {
 }
 
 impl Engine {
-    /// The best tier this CPU supports ([`Tier::detect`]), parallel iff the `parallel` feature
-    /// is compiled in, [`Precision::Exact`].
+    /// The best tier this CPU supports (`Tier::detect`), parallel iff the `parallel` feature
+    /// is compiled in, `Precision::Exact`.
     pub fn new() -> Self {
         Self {
             tier: Tier::detect(),
@@ -154,7 +154,7 @@ impl Engine {
         }
     }
 
-    /// `self` at [`Precision::Approximate`] — the opt-in faster math mode.
+    /// `self` at `Precision::Approximate` — the opt-in faster math mode.
     pub fn approximate(self) -> Self {
         Self {
             precision: Precision::Approximate,
