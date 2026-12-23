@@ -26,6 +26,9 @@ construction, and say so in `PORTING.md`.
   `QualityMap::from_variance`/`from_roi_rects`/`from_noise` + `--qp-map
   variance|noise:b,min,max|roi:x,y,w,h;...`. Commits `0144ba7`, `2c66628`, `55e5566`, `8e5858b`.
 
+- [x] Bound independent-region synthesis memory using the extended tile geometry and
+  tile buffers retained during nested Rayon work. Tested across 1, 2, 3, 4 and 8 workers.
+
 ## Next up
 
 - [x] **GPU encode readback bug fixed + f16 verified on llvmpipe** (`9733784e`,

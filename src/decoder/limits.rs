@@ -12,6 +12,9 @@
 
 use crate::error::{Error, Result};
 use crate::header::{OperatingPoint, PictureHeader, ToolHeader};
+use crate::tools::tiles::SYNTHESIS_DOWNSCALE;
+
+use super::reconstruct::picture_synthesis_tiles;
 
 /// Caller-set bounds on what a decode may consume. `None` means unlimited.
 ///
@@ -145,15 +148,12 @@ impl MemoryEstimate {
 
 /// Estimate the heap one decode of a picture with header `hdr` needs when synthesised with `op`.
 ///
-/// `live = fixed(op) + 20 B x picture samples + k(op) x samples of the largest synthesis tile
-/// + e(op) x samples of the other tiles that synthesise concurrently` — tiles map onto the
-/// rayon pool, so a tiled picture holds up to `threads` tiles' working sets and every tile's
-/// buffered output at once. `k` = 36/92/970 bytes per largest-tile sample and `e` = 36/60/600
-/// per *extra* concurrently-scheduled tile sample for SOP/BOP/HOP — an extra tile's steady
-/// working set, calibrated to the observed 32-thread peak + ~30 % (the concurrent peak is
-/// schedule-dependent; that margin is the best fixed bound short of serialising tiles). An
-/// untiled picture is one tile and pays no `e` term. `fixed` covers the packed networks
-///   resident during the decode.
+/// The estimate includes fixed model memory, 20 bytes per picture sample, and synthesis
+/// workspace. The ordinary grid uses calibrated per-sample costs of 50/105/1050 bytes for the
+/// largest tile and 50/70/650 bytes for additional concurrent tile samples in SOP/BOP/HOP.
+/// Independent-region tiling uses the actual extended and padded tiles. With nested Rayon
+/// work every tile can hold workspace while waiting, so the estimate charges the full
+/// per-tile cost for each of those jobs and also accounts for buffered tile outputs.
 ///
 /// On top of that, `live` is at least `MODEL_LOAD_PEAK[model_id]`: a cold decoder loads and
 /// packs the networks inside the decode, which transiently holds the checkpoint bytes plus
@@ -176,33 +176,57 @@ pub fn estimate_memory(
         OperatingPoint::Hop => (52 << 20, 1050, 650),
     };
     let (w, h) = (hdr.width as u64, hdr.height as u64);
-    // Tile areas the way the decoder computes them (region-aware tiling only shrinks tiles,
-    // so the region-free grid is the conservative case; a malformed tiling falls back to one
-    // whole-picture tile, which is what the decoder's own error would face).
+    let independent_tiles =
+        hdr.components[0].synthesis_tiling.is_some() && hdr.regions.is_some_and(|r| r.independent);
     let (lat_h, lat_w) = hdr.latent_size(0);
-    let areas = crate::tools::tiles::synthesis_tiles(
-        h as usize,
-        w as usize,
-        lat_h as usize,
-        lat_w as usize,
-        hdr.components[0].synthesis_tiling,
-        None,
+    let padded_sample_area = (SYNTHESIS_DOWNSCALE * SYNTHESIS_DOWNSCALE) as u64;
+    let (largest, total) = picture_synthesis_tiles(
+        hdr,
+        (h as usize, w as usize),
+        (lat_h as usize, lat_w as usize),
     )
-    .map(|ts| {
-        ts.iter()
-            .map(|t| t.image.width as u64 * t.image.height as u64)
-            .collect::<alloc::vec::Vec<u64>>()
+    .map(|tiles| {
+        tiles.iter().fold((0u64, 0u64), |(largest, total), tile| {
+            let area = if independent_tiles {
+                tile.latent.width as u64 * tile.latent.height as u64 * padded_sample_area
+            } else {
+                tile.image.width as u64 * tile.image.height as u64
+            };
+            (largest.max(area), total.saturating_add(area))
+        })
     })
-    .unwrap_or_else(|_| alloc::vec![w * h]);
-    let largest = areas.iter().copied().max().unwrap_or(0);
-    let total: u64 = areas.iter().sum();
-    // How many tile working sets can be live at once: the rayon pool's width, capped by the
-    // tile count. Without the `parallel` feature (or a 1-thread pool) tiles are sequential.
-    #[cfg(feature = "parallel")]
-    let par = rayon::current_num_threads() as u64;
-    #[cfg(not(feature = "parallel"))]
-    let par = 1u64;
-    let extra = (total - largest).min(largest.saturating_mul(par.saturating_sub(1)));
+    .unwrap_or_else(|_| {
+        let whole = if independent_tiles {
+            u64::from(lat_h) * u64::from(lat_w) * padded_sample_area
+        } else {
+            w * h
+        };
+        (whole, whole)
+    });
+    let synthesis = if independent_tiles {
+        // A tile enters nested Rayon work while its tensors are live. A worker waiting
+        // there may start another tile, so the worker count cannot cap live tile jobs.
+        let working_samples = if cfg!(feature = "parallel") {
+            total
+        } else {
+            largest
+        };
+        // Each component collects every output before stitching its tiles. The luma
+        // phase emits one plane per tile and the later chroma phase emits two.
+        let output = total.saturating_mul(core::mem::size_of::<[f32; 2]>() as u64);
+        per_tile_sample
+            .saturating_mul(working_samples)
+            .saturating_add(output)
+    } else {
+        #[cfg(feature = "parallel")]
+        let par = rayon::current_num_threads() as u64;
+        #[cfg(not(feature = "parallel"))]
+        let par = 1u64;
+        let extra = (total - largest).min(largest.saturating_mul(par.saturating_sub(1)));
+        per_tile_sample
+            .saturating_mul(largest)
+            .saturating_add(extra_tile_sample.saturating_mul(extra))
+    };
     let model_load = MODEL_LOAD_PEAK
         .get(hdr.model_id as usize)
         .copied()
@@ -218,8 +242,7 @@ pub fn estimate_memory(
     };
     let live_bytes = fixed
         .saturating_add(PER_PICTURE_SAMPLE.saturating_mul(w * h))
-        .saturating_add(per_tile_sample.saturating_mul(largest))
-        .saturating_add(extra_tile_sample.saturating_mul(extra))
+        .saturating_add(synthesis)
         .saturating_add(icci)
         .max(model_load);
     MemoryEstimate {
@@ -302,5 +325,39 @@ mod tests {
             overlap: 64,
         });
         assert!(e(&hdr, OperatingPoint::Hop) > e(&hdr, OperatingPoint::Sop));
+    }
+
+    #[test]
+    fn independent_region_bound_includes_extended_tiles_and_their_outputs() {
+        let mut hdr = header();
+        hdr.width = 2096;
+        hdr.height = 1400;
+        hdr.regions = Some(crate::header::Regions {
+            num_ver: 1,
+            num_hor: 2,
+            independent: true,
+            hyper_decoder_overlap: 0,
+            mcm_overlap: 0,
+        });
+        for component in &mut hdr.components {
+            component.synthesis_tiling = Some(crate::header::SynthesisTiling {
+                tile_size: 640,
+                overlap: 128,
+            });
+        }
+
+        // The padded extended tiles include a 768x768 tile and have a combined area
+        // of 3,749,888 samples. Even the serial path collects every tile's output.
+        let total = 3_749_888;
+        let active = if cfg!(feature = "parallel") {
+            total
+        } else {
+            768 * 768
+        };
+        let expected = (52 << 20) + 20 * 2096 * 1400 + 105 * active + 8 * total;
+        assert_eq!(
+            estimate_memory(&hdr, &ToolHeader::default(), OperatingPoint::Bop).live_bytes,
+            expected
+        );
     }
 }

@@ -4,6 +4,8 @@
 
 ### Fixed
 
+- Independent-region decode estimates use the extended synthesis tile geometry and account
+  for tile working sets that can stay live during nested Rayon work.
 - `decode_ref` chroma-subsampled vectors were failing `y.psi` by ~1.9–3.0 — **the stored
   reference dumps were stale, not a decoder defect.** A fresh `dump_decode.py` on the current
   `stream.bits` produces luma tensors matching our decode exactly (deterministic across
