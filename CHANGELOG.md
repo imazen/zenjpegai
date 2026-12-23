@@ -18,6 +18,14 @@
 
 ### Added
 
+- `Decoder::decode_image` and `Encoder::encode_image` use zenpixels for native packed RGB
+  and planar YUV. Decode keeps 10-bit codes in the low bits of `u16`, carries available
+  color signaling, and shares its output path with the RGB zencodec adapter. Existing
+  `RgbImage`, `YuvImage` and `Picture` callers can continue using their current methods.
+- The zencodec adapter predicts the displayed RGB dimensions, effective precision and
+  color format. Source metadata retains the original CICP, and requests for RGB output
+  from YUV streams fail before decoding.
+
 - `EncodeParams::clipping` / `--clipping`: the reference's `clipping_mode` — apply the
   checkpoint's `clip_thres` per-channel clamp after every analysis and hyper-encoder conv
   (`feature_clipping`). No shipped model carries `clip_thres`, so it is a no-op on the

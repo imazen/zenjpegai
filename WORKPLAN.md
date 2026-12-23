@@ -9,6 +9,9 @@ construction, and say so in `PORTING.md`.
 
 ## Landed
 
+- [x] Native zenpixels image input and output with shared RGB adapter paths. Padded RGB10
+  and odd-size 4:2:0 input tests check codestream bytes, precision and output samples.
+
 - [x] **UV-beta search** (`independent_beta_UV = 0`, upstream crashes on `import
   hyperopt`): `EncodeParams::uv_beta_search` + `--uv-beta-search` (`--bpp` only);
   `Encoder::find_uv_beta` sweeps ≤9 ints in `[min(βY/32,0.1·βY), max(5·βY,3·βY)]`,

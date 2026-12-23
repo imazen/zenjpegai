@@ -50,8 +50,16 @@ New here? Start with [`CONTRIBUTING.md`](CONTRIBUTING.md): setup, code map, how 
 
 ```rust
 let decoder = zenjpegai::Decoder::new("path/to/jpeg-ai-reference-software/models");
-let image = decoder.decode(&std::fs::read("picture.bits")?)?; // interleaved RGB
+let encoder = zenjpegai::Encoder::new("path/to/jpeg-ai-reference-software/models");
+let image = decoder.decode_image(&std::fs::read("picture.bits")?)?;
+let stream = encoder.encode_image(image.as_view(), zenjpegai::EncodeParams::default())?;
 ```
+
+`decode_image` returns a zenpixels `ImageBuf` with interleaved RGB or separate Y, Cb
+and Cr planes. Eight-bit codes use `u8`. Ten-bit codes use the low bits of native-endian
+`u16`. The encode example applies to untagged images. See `Encoder::encode_image` for
+the supported input layouts and color signaling. These APIs work with the default
+features. The `zencodec` adapter is optional.
 
 ```
 cargo build --release --features cli

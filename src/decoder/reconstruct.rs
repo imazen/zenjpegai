@@ -338,8 +338,8 @@ pub(crate) fn synthesis_geometry(
     lat_hw: (usize, usize),
 ) -> Result<(Vec<SynthesisTile>, usize, usize)> {
     let (h, w) = (hdr.height as usize, hdr.width as usize);
-    let out_h = h - hdr.diff_display_height as usize;
-    let out_w = w - hdr.diff_display_width as usize;
+    let (out_w, out_h) = hdr.display_size();
+    let (out_h, out_w) = (out_h as usize, out_w as usize);
     // The reference looks the luma tile's y_hat up by the chroma tile's picture area, so both
     // components must be tiled identically.
     if hdr.components[0].synthesis_tiling != hdr.components[1].synthesis_tiling {

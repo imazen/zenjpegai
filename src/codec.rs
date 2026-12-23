@@ -39,15 +39,12 @@
 //! behaviour. The common case — one [`crate::Limits`] per config, no per-job override — behaves
 //! exactly like using [`crate::Decoder`] directly.
 //!
-//! Only RGB output is exposed here ([`crate::Decoder::decode_with`], not
-//! [`crate::Decoder::decode_picture_with`]): a stream that decodes to YUV planes surfaces as
-//! [`crate::error::Error::Unsupported`], same as the plain API. Bit depths 1..=8 map to
-//! [`zenpixels::PixelFormat::RGB8_SRGB`] (narrowed losslessly, values already `<= 255`);
-//! 9..=16 map to [`zenpixels::PixelFormat::RGB16_SRGB`] with the sample's native bit depth
-//! left as-is in the low bits of each `u16` (not rescaled to fill 16 bits) — the same convention
-//! PNG/TIFF use for sub-16-bit-in-u16 samples. [`zenpixels::Cicp`] is forwarded from the stream's
-//! `RDI` when present, with `matrix_coefficients` forced to 0 (Identity/RGB): the output here is
-//! already RGB, not the coded YCbCr-like space.
+//! The adapter exposes RGB output. Use [`crate::Decoder::decode_image`] for YUV planes.
+//! RGB uses the native decoder's unsigned 8-bit or LSB-aligned 10-bit layout. The
+//! buffer carries the RDI color description when present. `ImageInfo::source_color`
+//! preserves the original CICP, including its matrix. The active pixel format
+//! describes the RGB output. Untagged streams use the adapter's sRGB assumption.
+//! Header-only probing describes YUV streams, and the RGB output entry points reject them.
 //!
 //! # The encode half
 //!
@@ -64,7 +61,8 @@
 //! limits too — the strictest wins), plus `max_output_bytes` applied to the coded stream.
 //! Cancellation goes through the same [`enough`] token the decoder uses.
 //!
-//! Inputs are interleaved RGB, 8 or 16 bits, full range, tagged sRGB/BT.709 or untagged. The
+//! Inputs are interleaved RGB, full range, tagged sRGB or untagged. The encoder accepts
+//! 8-bit storage and full-width or LSB-aligned codes in 16-bit storage. The
 //! `RDI` substream this encoder writes is the reference's default (no CICP), so a descriptor
 //! claiming any other colour space — or narrow range — is refused with
 //! [`UnsupportedOperation::PixelFormat`] rather than silently mislabelled; forwarding a
@@ -82,32 +80,29 @@ use alloc::sync::Arc;
 use whereat::{At, ErrorAtExt};
 use zencodec::advanced::{ImageFormatDefinition, Unsupported};
 use zencodec::decode::{
-    Decode, DecodeCapabilities, DecodeJob, DecodeOutput, DecoderConfig, OutputInfo, SinkError,
+    ColorAuthority, Decode, DecodeCapabilities, DecodeJob, DecodeOutput, DecoderConfig, OutputInfo,
+    SinkError,
 };
 use zencodec::encode::{
     EncodeCapabilities, EncodeDeclaration, EncodeJob, EncodeOutput, EncoderConfig, Fidelity,
     LossyTarget,
 };
 use zencodec::errors::{
-    CategorizedError, CodecError, CodecIoKind, ErrorCategory, ImageError, InternalKind,
-    InvalidKind, LimitKind, RequestError, ResourceError, UnsupportedImageKind,
-    UnsupportedOperation,
+    CategorizedError, CodecError, CodecIoKind, ErrorCategory, ImageError, InvalidKind, LimitKind,
+    RequestError, ResourceError, UnsupportedImageKind, UnsupportedOperation,
 };
 use zencodec::estimate::{ComputeEnvironment, ImageCharacteristics, ResourceEstimate};
 use zencodec::{ImageFormat, ImageInfo, Metadata, ResourceLimits};
-use zenpixels::{
-    Cicp, ColorSpace, PixelBuf, PixelFormat, PixelView, Primaries, SampleLayout, SignalRange,
-    Transfer,
-};
+use zenpixels::{Cicp, ColorOrigin, ColorSpace, ImageView, PixelFormat, PixelView};
 
 use crate::decoder::Headers;
+use crate::decoder::output::{output_hdr, rendering_cicp, rgb_output_format};
 use crate::error::Error;
-use crate::header::OperatingPoint;
+use crate::header::{ColourTransform, OperatingPoint};
 use crate::model::ModelSource;
 use crate::nn::fast::Engine;
-use crate::{
-    Decoder, EncodeLimits, EncodeParams, Encoder, Limits, RgbImage, estimate_encode_memory,
-};
+use crate::pixels::rgb16_lsb_layout;
+use crate::{Decoder, EncodeLimits, EncodeParams, Encoder, Limits, estimate_encode_memory};
 
 // ===========================================================================
 // Error <-> zencodec::CategorizedError
@@ -163,7 +158,9 @@ fn limit_kind_from_reason(reason: &str) -> LimitKind {
         LimitKind::Height
     } else if reason.contains("max_input_bytes") {
         LimitKind::InputSize
-    } else if reason.contains("max_memory_bytes") {
+    } else if reason.contains("max_memory_bytes")
+        || reason == crate::pixels::IMAGE_ALLOCATION_FAILURE
+    {
         LimitKind::Memory
     } else if reason.contains("max_output_bytes") {
         LimitKind::OutputSize
@@ -255,9 +252,11 @@ impl ModelSource for Arc<dyn ModelSource + Send + Sync> {
 // DecoderConfig (Tier 1)
 // ===========================================================================
 
-/// Pixel formats [`JpegAiDecoder`] can produce: RGB only (see the module docs — YUV picture
-/// output is not exposed through this bridge).
-static DECODE_FORMATS: &[PixelFormat] = &[PixelFormat::RGB8_SRGB, PixelFormat::RGB16_SRGB];
+/// RGB layouts with the adapter's default color space. Signaled color is carried per image.
+static DECODE_FORMATS: &[PixelFormat] = &[
+    PixelFormat::RGB8_SRGB,
+    PixelFormat::new_const(rgb16_lsb_layout(10), ColorSpace::SRGB),
+];
 
 static JPEGAI_DECODE_CAPS: DecodeCapabilities = DecodeCapabilities::new()
     .with_cheap_probe(true)
@@ -413,6 +412,11 @@ impl JpegAiDecodeJob {
     fn effective_limits(&self) -> Limits {
         self.job_limits.unwrap_or(self.config_limits)
     }
+
+    fn read_headers(&self, data: &[u8]) -> Result<Headers, At<CodecError>> {
+        self.effective_limits().check_input(data.len())?;
+        self.decoder.read_headers(data).map_err(into_codec_error)
+    }
 }
 
 fn limits_from_resource_limits(l: &ResourceLimits) -> Limits {
@@ -442,10 +446,7 @@ impl<'a> DecodeJob<'a> for JpegAiDecodeJob {
     }
 
     fn probe(&self, data: &[u8]) -> core::result::Result<ImageInfo, Self::Error> {
-        self.effective_limits()
-            .check_input(data.len())
-            .map_err(<Error as Into<At<CodecError>>>::into)?;
-        let headers = self.decoder.read_headers(data).map_err(into_codec_error)?;
+        let headers = self.read_headers(data)?;
         Ok(headers_to_info(&headers))
     }
 
@@ -461,13 +462,7 @@ impl<'a> DecodeJob<'a> for JpegAiDecodeJob {
     }
 
     fn output_info(&self, data: &[u8]) -> core::result::Result<OutputInfo, Self::Error> {
-        let info = self.probe(data)?;
-        let format = if info.source_color.bit_depth.unwrap_or(8) > 8 {
-            PixelFormat::RGB16_SRGB
-        } else {
-            PixelFormat::RGB8_SRGB
-        };
-        Ok(OutputInfo::full_decode(info.width, info.height, format))
+        rgb_output_info(&self.read_headers(data)?)
     }
 
     fn wrap_sink_error(err: SinkError) -> Self::Error {
@@ -484,13 +479,16 @@ impl<'a> DecodeJob<'a> for JpegAiDecodeJob {
         data: Cow<'a, [u8]>,
         _preferred: &[PixelFormat],
     ) -> core::result::Result<Self::Dec, Self::Error> {
-        self.effective_limits()
-            .check_input(data.len())
-            .map_err(<Error as Into<At<CodecError>>>::into)?;
+        let headers = self.read_headers(&data)?;
+        let output = rgb_output_info(&headers)?;
+        let mut info = headers_to_info(&headers);
+        (info.width, info.height) = (output.width, output.height);
         Ok(JpegAiDecoder {
             data,
             decoder: self.decoder,
             operating_point: self.operating_point,
+            info,
+            native_format: output.native_format,
             stop: self.stop,
         })
     }
@@ -529,6 +527,8 @@ pub struct JpegAiDecoder<'a> {
     data: Cow<'a, [u8]>,
     decoder: Arc<Decoder>,
     operating_point: Option<OperatingPoint>,
+    info: ImageInfo,
+    native_format: PixelFormat,
     stop: Option<zencodec::SharedPulse>,
 }
 
@@ -545,65 +545,59 @@ impl Decode for JpegAiDecoder<'_> {
         // would need its own `Decoder` (losing the shared model cache) — not exercised by any
         // caller yet, so left as a documented gap rather than guessed at.
         let _ = self.operating_point;
-        let picture = self
+        let image = self
             .decoder
-            .decode_with(&self.data, stop)
+            .decode_image_with(&self.data, stop)
             .map_err(into_codec_error)?;
-        let width = picture.width as u32;
-        let height = picture.height as u32;
-        let bit_depth = picture.bit_depth;
-        let headers = self
-            .decoder
-            .read_headers(&self.data)
-            .map_err(into_codec_error)?;
-        let mut info = ImageInfo::new(width, height, jpegai_format());
-        info.source_color.bit_depth = Some(bit_depth);
-        if let Some(cicp) = headers.rendering.cicp {
-            info.source_color.cicp = Some(Cicp::new(
-                cicp.colour_primaries,
-                cicp.transfer_characteristics,
-                0, // output here is already RGB, not the coded space.
-                cicp.full_range,
-            ));
+        let (signal, _) = image.into_parts();
+        let mut pixel_buffer = signal.into_packed().map_err(|_| yuv_output_unsupported())?;
+        if self.info.source_color.cicp.is_none() {
+            pixel_buffer = pixel_buffer
+                .with_format(self.native_format)
+                .map_err(|_| {
+                    At::<CodecError>::from(Error::InvalidData("invalid RGB output layout"))
+                })?
+                .with_origin(ColorOrigin::assumed());
         }
 
-        let (format, bytes) = if bit_depth <= 8 {
-            let bytes: alloc::vec::Vec<u8> = picture.data.iter().map(|&s| s as u8).collect();
-            (PixelFormat::RGB8_SRGB, bytes)
-        } else {
-            let mut bytes = alloc::vec::Vec::with_capacity(picture.data.len() * 2);
-            for s in &picture.data {
-                bytes.extend_from_slice(&s.to_ne_bytes());
-            }
-            (PixelFormat::RGB16_SRGB, bytes)
-        };
-        let pixel_buffer = PixelBuf::from_bytes(bytes, width, height, format).map_err(|e| {
-            let boxed: alloc::boxed::Box<dyn core::error::Error + Send + Sync> =
-                alloc::boxed::Box::new(e);
-            CodecError::from_parts(
-                Some("zenjpegai"),
-                ErrorCategory::Internal(InternalKind::Bug),
-                boxed,
-            )
-            .start_at()
-        })?;
-
-        Ok(DecodeOutput::new(pixel_buffer, info))
+        Ok(DecodeOutput::new(pixel_buffer, self.info))
     }
+}
+
+fn rgb_output_info(headers: &Headers) -> Result<OutputInfo, At<CodecError>> {
+    let hdr = &headers.picture;
+    match hdr.colour_transform {
+        ColourTransform::None => return Err(yuv_output_unsupported()),
+        ColourTransform::Custom { .. } => {
+            return Err(Error::Unsupported("user-defined colour transform").into());
+        }
+        ColourTransform::Bt709 if (hdr.s_ver, hdr.s_hor) != (1, 1) => {
+            return Err(Error::Unsupported("RGB output from a chroma-subsampled source").into());
+        }
+        ColourTransform::Bt709 => {}
+    }
+    let cicp = rendering_cicp(&headers.rendering).unwrap_or(Cicp::SRGB);
+    let format = rgb_output_format(hdr.bit_depth, Some(cicp))?;
+    let (width, height) = hdr.display_size();
+    Ok(OutputInfo::full_decode(width, height, format))
+}
+
+fn yuv_output_unsupported() -> At<CodecError> {
+    Error::Unsupported("the stream decodes to YUV planes: use decode_image").into()
 }
 
 fn headers_to_info(headers: &Headers) -> ImageInfo {
     let hdr = &headers.picture;
     let mut info = ImageInfo::new(hdr.width, hdr.height, jpegai_format());
     info.source_color.bit_depth = Some(hdr.bit_depth);
-    if let Some(cicp) = headers.rendering.cicp {
-        info.source_color.cicp = Some(Cicp::new(
-            cicp.colour_primaries,
-            cicp.transfer_characteristics,
-            0,
-            cicp.full_range,
-        ));
+    info.source_color.channel_count = Some(3);
+    info.source_color.cicp = rendering_cicp(&headers.rendering);
+    if info.source_color.cicp.is_some() {
+        info.source_color.color_authority = ColorAuthority::Cicp;
     }
+    let hdr = output_hdr(&headers.rendering);
+    info.source_color.content_light_level = hdr.content_light_level;
+    info.source_color.mastering_display = hdr.mastering;
     info
 }
 
@@ -611,10 +605,14 @@ fn headers_to_info(headers: &Headers) -> ImageInfo {
 // EncoderConfig (Tier 1) — the encode half of the bridge
 // ===========================================================================
 
-/// Pixel formats [`JpegAiEncoder`] accepts natively: interleaved RGB at 8 or 16 bits per
-/// sample, full range, sRGB-tagged or untagged (see the module docs for why other colour
-/// tagging is refused).
-static ENCODE_FORMATS: &[PixelFormat] = &[PixelFormat::RGB8_SRGB, PixelFormat::RGB16_SRGB];
+/// Packed RGB inputs in full-width or LSB-aligned storage. The encoder accepts
+/// both the listed full-range sRGB formats and their untagged equivalents.
+static ENCODE_FORMATS: &[PixelFormat] = &[
+    PixelFormat::RGB8_SRGB,
+    PixelFormat::RGB16_SRGB,
+    PixelFormat::new_const(rgb16_lsb_layout(8), ColorSpace::SRGB),
+    PixelFormat::new_const(rgb16_lsb_layout(10), ColorSpace::SRGB),
+];
 
 static JPEGAI_ENCODE_CAPS: EncodeCapabilities = EncodeCapabilities::new()
     .with_stop(true)
@@ -891,18 +889,18 @@ pub struct JpegAiEncoder {
 }
 
 impl JpegAiEncoder {
-    fn encode_rgb(self, src: RgbImage) -> core::result::Result<EncodeOutput, At<CodecError>> {
-        if src.width == 0 || src.height == 0 {
-            return Err(<Error as Into<At<CodecError>>>::into(
-                Error::InvalidArgument("empty pixel buffer"),
-            ));
-        }
+    fn encode_rgb(
+        self,
+        pixels: PixelView<'_>,
+    ) -> core::result::Result<EncodeOutput, At<CodecError>> {
+        crate::pixels::rgb_code_depth(&pixels)
+            .map_err(|_| unsupported_operation(UnsupportedOperation::PixelFormat))?;
         // The layered per-job limit check; the encoder's own (baked-in) limits are checked
         // again inside `encode_with` / `encode_to_bpp_with`, so the strictest wins.
         self.limits
             .check(
-                src.width,
-                src.height,
+                pixels.width() as usize,
+                pixels.height() as usize,
                 self.params.op,
                 self.target_bpp.is_some(),
             )
@@ -911,11 +909,12 @@ impl JpegAiEncoder {
             Some(t) => t,
             None => &enough::Unstoppable,
         };
+        let image = ImageView::from_primary(pixels);
         let out = match self.target_bpp {
             Some(bpp) => {
                 let (stream, matched) = self
                     .encoder
-                    .encode_to_bpp_with(src, bpp, self.params, stop)
+                    .encode_image_to_bpp_with(image, bpp, self.params, stop)
                     .map_err(into_codec_error)?;
                 let mut out = EncodeOutput::new(stream, jpegai_format());
                 // What the rate search decided, for callers that want it back.
@@ -924,7 +923,7 @@ impl JpegAiEncoder {
             }
             None => EncodeOutput::new(
                 self.encoder
-                    .encode_with(src, self.params, stop)
+                    .encode_image_with(image, self.params, stop)
                     .map_err(into_codec_error)?,
                 jpegai_format(),
             ),
@@ -941,52 +940,6 @@ impl JpegAiEncoder {
     }
 }
 
-/// A [`PixelView`] to the [`RgbImage`] [`Encoder::encode`] takes. Only the physical layout
-/// is converted (u8 samples widen to u16; u16 rows are native-endian); the colour contract is
-/// in the module docs.
-fn slice_to_rgb(pixels: &PixelView<'_>) -> core::result::Result<RgbImage, At<CodecError>> {
-    let f = pixels.format();
-    let depth = match f.layout() {
-        SampleLayout::RGB8 => 8,
-        SampleLayout::RGB16 => 16,
-        _ => return Err(unsupported_operation(UnsupportedOperation::PixelFormat)),
-    };
-    let color_ok = matches!(
-        f.color(),
-        ColorSpace::Rgb {
-            primaries: Primaries::Bt709,
-            transfer: Transfer::Srgb,
-            range: SignalRange::Full,
-            ..
-        } | ColorSpace::Untagged { .. }
-    );
-    if !color_ok {
-        return Err(unsupported_operation(UnsupportedOperation::PixelFormat));
-    }
-    let (w, h) = (pixels.width() as usize, pixels.height() as usize);
-    let mut data = alloc::vec::Vec::with_capacity(w * h * 3);
-    if depth == 8 {
-        for row in pixels.rows() {
-            data.extend(row.iter().map(|&v| u16::from(v)));
-        }
-    } else {
-        for row in pixels.rows() {
-            data.extend(
-                row.as_chunks::<2>()
-                    .0
-                    .iter()
-                    .map(|c| u16::from_ne_bytes(*c)),
-            );
-        }
-    }
-    Ok(RgbImage {
-        width: w,
-        height: h,
-        bit_depth: depth,
-        data,
-    })
-}
-
 impl zencodec::encode::Encoder for JpegAiEncoder {
     type Error = At<CodecError>;
 
@@ -995,7 +948,7 @@ impl zencodec::encode::Encoder for JpegAiEncoder {
     }
 
     fn encode(self, pixels: PixelView<'_>) -> core::result::Result<EncodeOutput, At<CodecError>> {
-        self.encode_rgb(slice_to_rgb(&pixels)?)
+        self.encode_rgb(pixels)
     }
 }
 
@@ -1074,20 +1027,32 @@ mod tests {
         assert_eq!(limit_kind_from_reason("something new"), LimitKind::Pixels);
     }
 
-    /// A default-constructed config can probe (header-only) but not decode — the module docs'
-    /// first mismatch. Exercised without any reference data: any well-formed-looking PIH bytes
-    /// would do, but real header bytes from `decoder::limits` tests keep this honest.
-    #[test]
-    fn default_config_probes_but_cannot_decode() {
+    fn picture_header() -> crate::header::PictureHeader {
         let bytes: alloc::vec::Vec<u8> = "011103401f00338000008a32c5001800"
             .as_bytes()
             .chunks(2)
             .map(|p| u8::from_str_radix(core::str::from_utf8(p).unwrap(), 16).unwrap())
             .collect();
-        let mut w = crate::container::CodestreamWriter::new();
-        w.substream(crate::container::Marker::Pih, &bytes).unwrap();
-        let stream = w.finish();
+        crate::header::PictureHeader::parse(&bytes).unwrap()
+    }
 
+    fn header_stream(
+        header: crate::header::PictureHeader,
+        rendering: crate::header::RenderingInfo,
+    ) -> alloc::vec::Vec<u8> {
+        use crate::container::{CodestreamWriter, Marker};
+
+        let mut w = CodestreamWriter::new();
+        w.substream(Marker::Pih, &header.write().unwrap()).unwrap();
+        w.substream(Marker::Rdi, &rendering.write().unwrap())
+            .unwrap();
+        w.finish()
+    }
+
+    /// A default-constructed config can probe a real header without loading a model.
+    #[test]
+    fn default_config_probes_but_cannot_decode() {
+        let stream = header_stream(picture_header(), Default::default());
         let config = JpegAiDecoderConfig::default();
         let job = config.job();
         let info = job
@@ -1104,5 +1069,72 @@ mod tests {
             err.category(),
             ErrorCategory::Request(RequestError::Invalid(InvalidKind::Parameters))
         );
+    }
+
+    #[test]
+    fn header_only_rgb10_keeps_unknown_cicp_and_uses_display_size() {
+        let mut header = picture_header();
+        header.bit_depth = 10;
+        header.diff_display_width = 6;
+        header.diff_display_height = 4;
+        let stream = header_stream(
+            header,
+            crate::header::RenderingInfo {
+                cicp: Some(crate::header::Cicp {
+                    colour_primaries: 240,
+                    transfer_characteristics: 240,
+                    matrix_coefficients: 1,
+                    full_range: false,
+                    chroma420_sample_loc_type: 0,
+                }),
+                ..Default::default()
+            },
+        );
+        let job = JpegAiDecoderConfig::default().job();
+        let probe = job.probe(&stream).unwrap();
+        assert_eq!((probe.width, probe.height), (560, 888));
+        assert_eq!(probe.source_color.cicp, Some(Cicp::new(240, 240, 1, false)));
+        let output = job.output_info(&stream).unwrap();
+        assert_eq!((output.width, output.height), (554, 884));
+        assert_eq!(
+            output.native_format.layout().packing(),
+            zenpixels::BitPacking::U10_LSB
+        );
+        assert!(matches!(
+            output.native_format.color(),
+            ColorSpace::Untagged { .. }
+        ));
+        let advertised = JpegAiDecoderConfig::supported_pixel_formats();
+        assert_eq!(advertised.len(), 2);
+        assert_eq!(advertised[0].layout().effective_bits(), 8);
+        assert_eq!(advertised[1].layout(), output.native_format.layout());
+    }
+
+    #[test]
+    fn header_only_yuv_metadata_does_not_promise_rgb_output() {
+        let mut header = picture_header();
+        header.colour_transform = ColourTransform::None;
+        let stream = header_stream(
+            header,
+            crate::header::RenderingInfo {
+                cicp: Some(crate::header::Cicp {
+                    colour_primaries: 9,
+                    transfer_characteristics: 16,
+                    matrix_coefficients: 9,
+                    full_range: false,
+                    chroma420_sample_loc_type: 0,
+                }),
+                ..Default::default()
+            },
+        );
+        let job = JpegAiDecoderConfig::default().job();
+        assert_eq!(
+            job.probe(&stream).unwrap().source_color.cicp,
+            Some(Cicp::BT2100_PQ_YCBCR_LIMITED)
+        );
+        let expected = ErrorCategory::Image(ImageError::Unsupported(UnsupportedImageKind::Feature));
+        assert_eq!(job.output_info(&stream).unwrap_err().category(), expected);
+        let err = job.decoder(Cow::Borrowed(&stream), &[]).err().unwrap();
+        assert_eq!(err.category(), expected);
     }
 }

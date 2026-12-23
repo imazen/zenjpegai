@@ -49,6 +49,9 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use whereat::{At, at};
+use zenpixels::ImageView;
+
+use self::colour::{Source, preprocess_source};
 
 use crate::container::{CodestreamWriter, Marker, join_dependent_regions, join_threads};
 use crate::decoder::entropy::{
@@ -531,16 +534,46 @@ impl Encoder {
         Ok(set)
     }
 
-    /// Encode one source picture — an 8- or 16-bit [`RgbImage`] (coded as BT.709 4:4:4, or the
-    /// coded subsampling `params.c_ver` / `c_hor` select) or a planar [`YuvImage`]
-    /// (`crate::decoder::output::YuvImage`), whose chroma plane size sets `s_ver` / `s_hor` and
-    /// which is coded as `colour_transform_idx` 0.
+    /// Encode a source picture using the sample containers [`crate::RgbImage`] and
+    /// [`crate::YuvImage`]. RGB uses the BT.709 transform. For planar YUV, the chroma
+    /// plane sizes determine the source subsampling and the encoder keeps the YUV codes.
     pub fn encode(
         &self,
         src: impl Into<SourceImage>,
         params: EncodeParams,
     ) -> core::result::Result<Vec<u8>, At<Error>> {
         self.encode_with(src, params, &enough::Unstoppable)
+    }
+
+    /// Encode a borrowed zenpixels image. Accepts interleaved RGB or separate Y, Cb and Cr
+    /// planes (4:4:4, 4:2:2 or 4:2:0), with full-width or LSB-aligned unsigned codes in
+    /// 8- or 16-bit native-endian storage. Supported precisions are 8, 10, 12, 14
+    /// and 16 bits. The decoder supports 8 and 10 bits. Each row uses its own stride.
+    ///
+    /// RGB uses the same BT.709 transform as [`Self::encode`]. YUV codes are used at their
+    /// supplied subsampling. Input must be untagged or full-range sRGB for RGB, and
+    /// untagged with full-range codes for YUV. Unsupported signaling, auxiliary image
+    /// groups, pending orientation and crops off the chroma grid return an error.
+    pub fn encode_image(
+        &self,
+        image: ImageView<'_>,
+        params: EncodeParams,
+    ) -> core::result::Result<Vec<u8>, At<Error>> {
+        self.encode_image_with(image, params, &enough::Unstoppable)
+    }
+
+    /// [`Self::encode_image`] with cooperative cancellation.
+    pub fn encode_image_with(
+        &self,
+        image: ImageView<'_>,
+        params: EncodeParams,
+        stop: &dyn enough::Stop,
+    ) -> core::result::Result<Vec<u8>, At<Error>> {
+        let signal = Source::image_signal(image).map_err(|e| at!(e))?;
+        let source = Source::Native(&signal);
+        self.encode_inner(&source, params, None, stop, false)
+            .map(|(stream, _)| stream)
+            .map_err(|e| at!(e))
     }
 
     /// [`Encoder::encode`] with a quality map: one `qp` in `-8..=8` per *latent* position
@@ -554,7 +587,7 @@ impl Encoder {
         quality_map: &QualityMap,
     ) -> core::result::Result<Vec<u8>, At<Error>> {
         self.encode_inner(
-            &src.into(),
+            &Source::Legacy(&src.into()),
             params,
             Some(quality_map),
             &enough::Unstoppable,
@@ -572,7 +605,7 @@ impl Encoder {
         params: EncodeParams,
         stop: &dyn enough::Stop,
     ) -> core::result::Result<Vec<u8>, At<Error>> {
-        self.encode_inner(&src.into(), params, None, stop, false)
+        self.encode_inner(&Source::Legacy(&src.into()), params, None, stop, false)
             .map(|(stream, _)| stream)
             .map_err(|e| at!(e))
     }
@@ -609,7 +642,13 @@ impl Encoder {
         quality_map: Option<&QualityMap>,
     ) -> core::result::Result<(Vec<u8>, [ComponentTrace; 2]), At<Error>> {
         let (stream, components) = self
-            .encode_inner(&src.into(), params, quality_map, &enough::Unstoppable, true)
+            .encode_inner(
+                &Source::Legacy(&src.into()),
+                params,
+                quality_map,
+                &enough::Unstoppable,
+                true,
+            )
             .map_err(|e| at!(e))?;
         Self::trace(stream, components, quality_map).map_err(|e| at!(e))
     }
@@ -709,7 +748,7 @@ impl Encoder {
 
     fn encode_inner(
         &self,
-        src: &SourceImage,
+        src: &Source<'_>,
         params: EncodeParams,
         quality_map: Option<&QualityMap>,
         stop: &dyn enough::Stop,
@@ -728,7 +767,7 @@ impl Encoder {
             .then(|| region_counts(src.height(), src.width()))
             .flatten()
             .map(|(v, h)| (v as usize, h as usize));
-        let input = preprocess(src, &meta)?;
+        let input = preprocess_source(src, &meta)?;
         let planes = [&input.luma, &input.chroma];
         // The two analyses are independent (the chroma transform reads its own plane and its
         // own checkpoints); the luma and chroma passes run concurrently.
@@ -758,7 +797,7 @@ impl Encoder {
         let icci_org = params
             .eicci
             .is_some()
-            .then(|| filters::icci::org_planes(src, &meta))
+            .then(|| filters::icci::org_source_planes(src, &meta))
             .transpose()?;
         // RDLR's distortion metric reads the source luma (`org_img_i`), the same
         // planes EFE uses — reuse them when the post-filters already built them.
@@ -811,13 +850,29 @@ impl Encoder {
         params: EncodeParams,
         stop: &dyn enough::Stop,
     ) -> core::result::Result<(Vec<u8>, RateMatch), At<Error>> {
-        self.rate_match(&src.into(), target_bpp, params, stop)
+        self.rate_match(&Source::Legacy(&src.into()), target_bpp, params, stop)
+            .map_err(|e| at!(e))
+    }
+
+    /// [`Self::encode_to_bpp_with`] for a borrowed zenpixels image. The image contract
+    /// is the same as [`Self::encode_image`].
+    pub fn encode_image_to_bpp_with(
+        &self,
+        image: ImageView<'_>,
+        target_bpp: f64,
+        params: EncodeParams,
+        stop: &dyn enough::Stop,
+    ) -> core::result::Result<(Vec<u8>, RateMatch), At<Error>> {
+        stop.check().map_err(|e| at!(Error::from(e)))?;
+        let signal = Source::image_signal(image).map_err(|e| at!(e))?;
+        let source = Source::Native(&signal);
+        self.rate_match(&source, target_bpp, params, stop)
             .map_err(|e| at!(e))
     }
 
     fn rate_match(
         &self,
-        src: &SourceImage,
+        src: &Source<'_>,
         target_bpp: f64,
         params: EncodeParams,
         stop: &dyn enough::Stop,
@@ -829,7 +884,7 @@ impl Encoder {
         let _grant = self.check_limits(src.width(), src.height(), op, true, stop)?;
         let meta = src.meta(params.c_ver, params.c_hor)?;
         let pixels = (src.width() * src.height()) as f64;
-        let input = preprocess(src, &meta)?;
+        let input = preprocess_source(src, &meta)?;
         let base_params = EncodeParams { op, ..params };
         let independent = (params.regions == Some(RegionMode::Independent))
             .then(|| region_counts(src.height(), src.width()))
@@ -845,7 +900,7 @@ impl Encoder {
         let icci_org = params
             .eicci
             .is_some()
-            .then(|| filters::icci::org_planes(src, &meta))
+            .then(|| filters::icci::org_source_planes(src, &meta))
             .transpose()?;
         let rdlr_planes = base_params
             .rdlr
@@ -1055,7 +1110,7 @@ impl Encoder {
     #[allow(clippy::too_many_arguments)]
     fn find_uv_beta(
         &self,
-        src: &SourceImage,
+        src: &Source<'_>,
         meta: &SourceMeta,
         target_bpp: f64,
         beta_y: i32,
@@ -1093,7 +1148,7 @@ impl Encoder {
                 crate::Picture::Yuv(y) => SourceImage::Yuv(y),
                 crate::Picture::Rgb(r) => SourceImage::Rgb(r),
             };
-            let reco = colour::source_planes(&reco, meta)?;
+            let reco = colour::source_planes(&Source::Legacy(&reco), meta)?;
             let mse = |a: &[f32], b: &[f32]| -> f64 {
                 a.iter()
                     .zip(b)
@@ -1632,7 +1687,7 @@ impl Encoder {
 
     /// The chroma RDLR's `org_img_i` (`to_420_()`): the source chroma planes at
     /// 4:2:0 resolution, stacked into a `[2, h/2, w/2]` tensor at `0..255`.
-    fn uv_rdlr_planes(src: &SourceImage, meta: &SourceMeta) -> Result<Tensor<f32>> {
+    fn uv_rdlr_planes(src: &Source<'_>, meta: &SourceMeta) -> Result<Tensor<f32>> {
         let p = colour::source_planes(src, meta)?;
         let (mut u, v, tch, tcw) = colour::to_coded_format(
             p.u,
@@ -2485,7 +2540,7 @@ fn skip_mask_or_cubes(
 /// `EFElinear.compress`'s `org_img_i`: the source's planes in `[0, 255]` at its own
 /// chroma subsampling (`img.to_YUV_()` + `convert_range_`), as decoder-side `Planes`.
 fn efe_source_planes(
-    src: &SourceImage,
+    src: &Source<'_>,
     meta: &SourceMeta,
 ) -> Result<crate::decoder::reconstruct::Planes> {
     let sp = colour::source_planes(src, meta)?;

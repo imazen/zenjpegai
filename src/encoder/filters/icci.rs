@@ -18,7 +18,7 @@
 use alloc::vec::Vec;
 
 use crate::decoder::reconstruct::Planes;
-use crate::encoder::colour::{SourceImage, SourceMeta};
+use crate::encoder::colour::{Source, SourceImage, SourceMeta};
 use crate::encoder::msssim;
 use crate::error::{Error, Result};
 use crate::filters::icci::{CHROMA_SHORT_LIST, FilterTile, LUMA_SHORT_LIST};
@@ -205,6 +205,10 @@ pub fn enc_tile_layout(
 /// for the only sources the tool runs on). A `diff_display` border means this is larger
 /// than the displayed `rec` — [`select`] reads its top-left `rec`-sized area.
 pub fn org_planes(src: &SourceImage, meta: &SourceMeta) -> Result<Planes> {
+    org_source_planes(&Source::Legacy(src), meta)
+}
+
+pub(crate) fn org_source_planes(src: &Source<'_>, meta: &SourceMeta) -> Result<Planes> {
     let sp = crate::encoder::colour::source_planes_01(src, meta)?;
     let (w, h) = (src.width(), src.height());
     let plane = |data: Vec<f32>, ph, pw| Tensor::from_vec(1, ph, pw, data);
