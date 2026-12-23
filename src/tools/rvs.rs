@@ -49,28 +49,29 @@ pub fn likely(scale_log: &Tensor<i32>) -> Result<Tensor<u16>> {
 pub(crate) fn likely_par(parallel: bool, scale_log: &Tensor<i32>) -> Result<Tensor<u16>> {
     let (c, h, w) = (scale_log.c, scale_log.h, scale_log.w);
     let mut out = Tensor::<u16>::zeros(c, h, w)?;
-    let (bh, bw) = (h.div_ceil(BLOCK), w.div_ceil(BLOCK));
+    if out.data.is_empty() {
+        return Ok(out);
+    }
     crate::decoder::stats::for_each_chunk(parallel, &mut out.data, h * w, |ch, dst| {
         let src = scale_log.plane(ch);
-        let mut block = alloc::vec![0i64; bh * bw];
-        for by in 0..bh {
-            for bx in 0..bw {
-                let mut sum = 0i64;
-                for y in by * BLOCK..(by + 1) * BLOCK {
-                    for x in bx * BLOCK..(bx + 1) * BLOCK {
-                        sum += if y < h && x < w {
-                            src[y * w + x] as i64
-                        } else {
-                            PAD_VALUE
-                        };
-                    }
+        for y in (0..h).step_by(BLOCK) {
+            let rows = (h - y).min(BLOCK);
+            for x in (0..w).step_by(BLOCK) {
+                let cols = (w - x).min(BLOCK);
+                // Count the padding once, then broadcast the result directly to the live rows.
+                let mut sum = (BLOCK * BLOCK - rows * cols) as i64 * PAD_VALUE;
+                for r in y..y + rows {
+                    let start = r * w + x;
+                    sum += src[start..start + cols]
+                        .iter()
+                        .map(|&v| i64::from(v))
+                        .sum::<i64>();
                 }
-                block[by * bw + bx] = ((sum + 32) >> 6).clamp(0, log2lin::LEN as i64 - 1);
-            }
-        }
-        for y in 0..h {
-            for x in 0..w {
-                dst[y * w + x] = block[(y / BLOCK) * bw + x / BLOCK] as u16;
+                let index = ((sum + 32) >> 6).clamp(0, log2lin::LEN as i64 - 1) as u16;
+                for r in y..y + rows {
+                    let start = r * w + x;
+                    dst[start..start + cols].fill(index);
+                }
             }
         }
     });
@@ -265,6 +266,51 @@ mod tests {
         assert_eq!(l.at(0, 0, 8), edge);
         let corner = ((640 + 63 * 1411 + 32) >> 6) as u16;
         assert_eq!(l.at(0, 8, 8), corner);
+    }
+
+    #[test]
+    fn likely_empty_planes() {
+        for (c, h, w) in [(1, 0, 3), (1, 4, 0), (0, usize::MAX, 2)] {
+            let t = Tensor::zeros(c, h, w).unwrap();
+            for parallel in [false, true] {
+                let map = likely_par(parallel, &t).unwrap();
+                assert_eq!((map.c, map.h, map.w), (c, h, w));
+                assert!(map.data.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn likely_matches_padded_blocks() {
+        for (h, w) in [(1, 1), (4, 16), (8, 8), (9, 7), (16, 9), (17, 23)] {
+            let mut t = Tensor::zeros(3, h, w).unwrap();
+            t.data[..h * w].fill(i32::MIN);
+            t.data[h * w..2 * h * w].fill(i32::MAX);
+            for (i, code) in t.data[2 * h * w..].iter_mut().enumerate() {
+                *code = (i * 67 % 2001) as i32;
+            }
+            let serial = likely_par(false, &t).unwrap();
+            assert_eq!(likely_par(true, &t).unwrap(), serial);
+            for ch in 0..t.c {
+                for y in 0..h {
+                    for x in 0..w {
+                        let mut sum = 0i64;
+                        for dy in 0..8 {
+                            for dx in 0..8 {
+                                let (r, s) = (y / 8 * 8 + dy, x / 8 * 8 + dx);
+                                sum += if r < h && s < w {
+                                    i64::from(t.at(ch, r, s))
+                                } else {
+                                    1411
+                                };
+                            }
+                        }
+                        let expected = ((sum + 32) >> 6).clamp(0, log2lin::LEN as i64 - 1);
+                        assert_eq!(i64::from(serial.at(ch, y, x)), expected);
+                    }
+                }
+            }
+        }
     }
 
     #[test]

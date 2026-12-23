@@ -9,6 +9,9 @@ construction, and say so in `PORTING.md`.
 
 ## Landed
 
+- [x] Native zenpixels image input and output with shared RGB adapter paths. Padded RGB10
+  and odd-size 4:2:0 input tests check codestream bytes, precision and output samples.
+
 - [x] **UV-beta search** (`independent_beta_UV = 0`, upstream crashes on `import
   hyperopt`): `EncodeParams::uv_beta_search` + `--uv-beta-search` (`--bpp` only);
   `Encoder::find_uv_beta` sweeps ≤9 ints in `[min(βY/32,0.1·βY), max(5·βY,3·βY)]`,
@@ -19,9 +22,14 @@ construction, and say so in `PORTING.md`.
   lists, `model::load::clip_bounds`/`clip_channels`, `forward_clip` on analysis prim/sec +
   hyper_encoder (E1B..E5B / E1H..E5H / HE1..HE5), `EncodeParams::clipping` + `--clipping`,
   `scripts/ref_vectors/inject_clip_thres.py`. Commits `06c1d94`, `68ae33e`, `83f5010`.
+- [x] Fill RVS likelihood maps directly from each source block. Check partial
+  blocks, empty planes and serial versus parallel agreement in `tools::rvs::tests`.
 - [x] **qp_map_type 0/1/2 generators** (upstream crashes: `img` NameError, unset config):
   `QualityMap::from_variance`/`from_roi_rects`/`from_noise` + `--qp-map
   variance|noise:b,min,max|roi:x,y,w,h;...`. Commits `0144ba7`, `2c66628`, `55e5566`, `8e5858b`.
+
+- [x] Bound independent-region synthesis memory using the extended tile geometry and
+  tile buffers retained during nested Rayon work. Tested across 1, 2, 3, 4 and 8 workers.
 
 ## Next up
 

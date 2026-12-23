@@ -338,8 +338,8 @@ pub(crate) fn synthesis_geometry(
     lat_hw: (usize, usize),
 ) -> Result<(Vec<SynthesisTile>, usize, usize)> {
     let (h, w) = (hdr.height as usize, hdr.width as usize);
-    let out_h = h - hdr.diff_display_height as usize;
-    let out_w = w - hdr.diff_display_width as usize;
+    let (out_w, out_h) = hdr.display_size();
+    let (out_h, out_w) = (out_h as usize, out_w as usize);
     // The reference looks the luma tile's y_hat up by the chroma tile's picture area, so both
     // components must be tiled identically.
     if hdr.components[0].synthesis_tiling != hdr.components[1].synthesis_tiling {
@@ -347,20 +347,25 @@ pub(crate) fn synthesis_geometry(
             "different synthesis tiling for luma and chroma",
         ));
     }
-    // Tiles only respect region borders when regions are independently decodable.
-    let independent_regions = hdr
-        .regions
-        .filter(|r| r.independent)
-        .map(|_| region_grid(hdr, 0, Plane::Image));
-    let tiles = synthesis_tiles(
-        h,
-        w,
-        lat_hw.0,
-        lat_hw.1,
-        hdr.components[0].synthesis_tiling,
-        independent_regions.as_ref(),
-    )?;
-    Ok((tiles, out_h, out_w))
+    Ok((picture_synthesis_tiles(hdr, (h, w), lat_hw)?, out_h, out_w))
+}
+
+/// The tile layout used by both synthesis and its memory estimate.
+pub(super) fn picture_synthesis_tiles(
+    hdr: &PictureHeader,
+    (h, w): (usize, usize),
+    lat_hw: (usize, usize),
+) -> Result<Vec<SynthesisTile>> {
+    let tiling = hdr.components[0].synthesis_tiling;
+    let regions = if let Some(regions) = hdr.regions.filter(|r| r.independent && tiling.is_some()) {
+        if regions.num_ver == 0 || regions.num_hor == 0 {
+            return Err(Error::InvalidData("empty independent region grid"));
+        }
+        Some(region_grid(hdr, 0, Plane::Image))
+    } else {
+        None
+    };
+    synthesis_tiles(h, w, lat_hw.0, lat_hw.1, tiling, regions.as_ref())
 }
 
 /// Everything the luma component chain needs to run its synthesis while the chroma chain is

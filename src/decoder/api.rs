@@ -8,7 +8,7 @@ use whereat::{At, at};
 
 use super::budget::MemoryBudget;
 use super::limits::{Limits, MemoryEstimate};
-use super::output::{Picture, RgbImage, finish_par, to_source_format_par};
+use super::output::{Picture, RgbImage, finish_image, finish_par, to_source_format_par};
 use super::reconstruct;
 use super::stats::{Gate, Probe, Tick, record};
 use super::{DecodeStats, Headers, decode_components, read_headers};
@@ -28,6 +28,13 @@ struct ModelSet {
     common: [CommonModel; 2],
     luma: SynthesisPrimary,
     chroma: SynthesisSecondary,
+}
+
+struct ReconstructedPicture {
+    headers: Headers,
+    planes: reconstruct::Planes,
+    // Keep the job admitted until the caller's output buffer has been written.
+    _grant: Option<super::budget::BudgetGuard>,
 }
 
 /// A JPEG AI decoder bound to a directory of upstream checkpoints.
@@ -203,6 +210,33 @@ impl Decoder {
         self.decode_inner(stream, self.max_channels, None, &enough::Unstoppable)
     }
 
+    /// Decode to a zenpixels image at the source precision and chroma subsampling.
+    ///
+    /// RGB is interleaved. YUV uses separate Y, Cb and Cr planes. Eight-bit codes use
+    /// `u8` storage, and 10-bit codes occupy the low bits of native-endian `u16`.
+    /// RDI color signaling is available on the output. Without a color description
+    /// the result is untagged.
+    pub fn decode_image(&self, stream: &[u8]) -> Result<zenpixels::ImageBuf, At<Error>> {
+        self.decode_image_with(stream, &enough::Unstoppable)
+    }
+
+    /// [`Self::decode_image`] with cooperative cancellation.
+    pub fn decode_image_with(
+        &self,
+        stream: &[u8],
+        stop: &dyn enough::Stop,
+    ) -> Result<zenpixels::ImageBuf, At<Error>> {
+        self.decode_to(
+            stream,
+            self.max_channels,
+            None,
+            stop,
+            |parallel, headers, planes| {
+                finish_image(parallel, &headers.picture, &headers.rendering, planes)
+            },
+        )
+    }
+
     /// [`Decoder::decode_picture`] that also reports how long each pipeline stage took
     /// (see [`DecodeStats`]). The decode itself is identical either way; the timers add
     /// under a millisecond.
@@ -314,7 +348,40 @@ impl Decoder {
         probe: Option<&Probe>,
         stop: &dyn enough::Stop,
     ) -> Result<Picture, At<Error>> {
+        self.decode_to(
+            stream,
+            max_channels,
+            probe,
+            stop,
+            |parallel, headers, planes| finish_par(parallel, &headers.picture, planes),
+        )
+    }
+
+    fn decode_to<T>(
+        &self,
+        stream: &[u8],
+        max_channels: [Option<u16>; 2],
+        probe: Option<&Probe>,
+        stop: &dyn enough::Stop,
+        finish: impl FnOnce(bool, &Headers, &reconstruct::Planes) -> crate::error::Result<T>,
+    ) -> Result<T, At<Error>> {
         let t_total = Tick::now();
+        let picture = self.reconstruct_picture(stream, max_channels, probe, stop)?;
+        let t = Tick::now();
+        let output =
+            finish(self.engine.parallel, &picture.headers, &picture.planes).map_err(|e| at!(e))?;
+        record(probe.map(|p| &p.output), t);
+        record(probe.map(|p| &p.total), t_total);
+        Ok(output)
+    }
+
+    fn reconstruct_picture(
+        &self,
+        stream: &[u8],
+        max_channels: [Option<u16>; 2],
+        probe: Option<&Probe>,
+        stop: &dyn enough::Stop,
+    ) -> Result<ReconstructedPicture, At<Error>> {
         // Checks from pooled tasks funnel through the gate: a counting `Stop` sees the same
         // check sequence a serial decode would produce.
         let gate = Gate::new(stop);
@@ -334,7 +401,7 @@ impl Decoder {
         // Admission control: wait for (or be refused by) the shared budget before the model
         // load and the picture-sized buffers. The grant is held to the end of the call —
         // success, error and cancellation alike — by the RAII guard.
-        let _grant = self
+        let grant = self
             .budget
             .as_ref()
             .map(|b| b.acquire(estimate.live_bytes, stop))
@@ -448,11 +515,11 @@ impl Decoder {
         };
         drop(luma_scale_log);
         record(probe.map(|p| &p.filters), t);
-        let t = Tick::now();
         stop.check().map_err(|r| at!(Error::from(r)))?;
-        let picture = finish_par(eng.parallel, hdr, &planes).map_err(|e| at!(e))?;
-        record(probe.map(|p| &p.output), t);
-        record(probe.map(|p| &p.total), t_total);
-        Ok(picture)
+        Ok(ReconstructedPicture {
+            headers,
+            planes,
+            _grant: grant,
+        })
     }
 }

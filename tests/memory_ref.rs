@@ -141,6 +141,37 @@ fn estimate_covers_tracked_peak_every_vector() {
     );
 }
 
+#[cfg(feature = "parallel")]
+#[test]
+fn independent_region_peak_fits_the_estimate_across_worker_counts() {
+    let _serial = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let name = "img01_base_off_indregions_threads8_m2";
+    let pool_limit = zenjpegai::nn::fast::pool_limit();
+    // Both fresh decodes in measured() must run with the recycle pool disabled.
+    zenjpegai::nn::fast::set_pool_limit(0);
+    let peaks = [1, 2, 3, 4, 8].map(|workers| {
+        let (first, second, estimate) = rayon::ThreadPoolBuilder::new()
+            .num_threads(workers)
+            .build()
+            .unwrap()
+            .install(|| measured(name));
+        (workers, estimate.live_bytes, [first, second])
+    });
+    zenjpegai::nn::fast::set_pool_limit(pool_limit);
+    for (workers, estimate, reports) in peaks {
+        for report in reports {
+            let peak = report.tracked_peak_bytes;
+            eprintln!("{workers} workers: estimated {estimate}, tracked {peak}");
+            assert!(
+                peak > 0 && peak <= estimate,
+                "{workers} workers: estimated {estimate}, tracked {peak}"
+            );
+        }
+    }
+}
+
 /// A budget the size of one estimate admits exactly one decode at a time.
 #[test]
 fn budget_serialises_concurrent_decodes() {

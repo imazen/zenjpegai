@@ -19,10 +19,16 @@
 //! streams are rejected (`scripts/ref_vectors/probe_colour_transform2.py`, PORTING.md).
 
 use alloc::vec::Vec;
+use zenpixels::{
+    AlphaMode, ChromaSiting, Cicp, ColorOrigin, ColorSpace, ContentLightLevel, HdrMetadata,
+    ImageBuf, MasteringDisplay, MatrixCoefficients, PixelBuf, PixelFormat, PlanarBuf, PlaneBuf,
+    PlaneFormat, PlaneRole, Primaries, SampleLayout, SampleType, SignalRange, Transfer,
+};
 
 use super::reconstruct::Planes;
 use crate::error::{Error, Result};
-use crate::header::{ColourTransform, PictureHeader};
+use crate::header::{ColourTransform, PictureHeader, RenderingInfo};
+use crate::pixels::{rgb16_lsb_layout, sample_packing, sample_vec};
 use crate::tensor::Tensor;
 
 // BT.709 (`YuvStd.params_dict['709']`), combined in f64 like the Python source, then narrowed
@@ -328,17 +334,28 @@ pub fn quantize_plane(data: &[f32], bit_depth: u8) -> Vec<u16> {
 
 /// [`quantize_plane`], chunked over the input when `parallel` holds.
 pub(crate) fn quantize_plane_par(parallel: bool, data: &[f32], bit_depth: u8) -> Vec<u16> {
-    let max = ((1u32 << bit_depth) - 1) as f32;
     let mut out = alloc::vec![0u16; data.len()];
-    let _out_charge = crate::mem::Charge::of_vec(&out);
-    crate::decoder::stats::for_each_chunk(parallel, &mut out, 16384, |i, chunk| {
+    write_plane(parallel, data, bit_depth, &mut out, core::convert::identity);
+    out
+}
+
+fn write_plane<T: Send>(
+    parallel: bool,
+    data: &[f32],
+    bit_depth: u8,
+    out: &mut [T],
+    store: fn(u16) -> T,
+) {
+    let max = ((1u32 << bit_depth) - 1) as f32;
+    let _out_charge = crate::mem::Charge::new(core::mem::size_of_val(out));
+    crate::decoder::stats::for_each_chunk(parallel, out, 16384, |i, chunk| {
         let base = i * 16384;
         for (j, d) in chunk.iter_mut().enumerate() {
-            *d = libm::rintf(convert_range(data[base + j].clamp(0.0, 255.0), 255.0, max))
+            let code = libm::rintf(convert_range(data[base + j].clamp(0.0, 255.0), 255.0, max))
                 .clamp(0.0, max) as u16;
+            *d = store(code);
         }
     });
-    out
 }
 
 /// The tail of the decoder for planes already in the source's chroma format (post-filters, if
@@ -349,24 +366,12 @@ pub fn finish(hdr: &PictureHeader, planes: &Planes) -> Result<Picture> {
 
 /// [`finish`], pooled colour + quantise work when `parallel` holds.
 pub(crate) fn finish_par(parallel: bool, hdr: &PictureHeader, planes: &Planes) -> Result<Picture> {
-    if hdr.bit_depth != 8 && hdr.bit_depth != 10 {
-        return Err(Error::InvalidData("bit depth must be 8 or 10"));
-    }
-    match hdr.colour_transform {
-        ColourTransform::Bt709 => {
-            if (hdr.s_ver, hdr.s_hor) != (1, 1) {
-                // to_RGB_ would up-sample first; an RGB source is never subsampled.
-                return Err(Error::Unsupported(
-                    "RGB output from a chroma-subsampled source",
-                ));
-            }
-            Ok(Picture::Rgb(quantize_par(
-                parallel,
-                &to_rgb_planes_owned_par(parallel, hdr, planes.clone())?,
-                hdr.bit_depth,
-            )?))
-        }
-        ColourTransform::None => {
+    finish_with(
+        parallel,
+        hdr,
+        planes,
+        |rgb| quantize_par(parallel, rgb, hdr.bit_depth).map(Picture::Rgb),
+        || {
             let (y, uv) = crate::decoder::stats::join2(
                 parallel,
                 || quantize_plane_par(parallel, &planes.y.data, hdr.bit_depth),
@@ -388,14 +393,201 @@ pub(crate) fn finish_par(parallel: bool, hdr: &PictureHeader, planes: &Planes) -
                 chroma_width: planes.u.w,
                 chroma_height: planes.u.h,
                 bit_depth: hdr.bit_depth,
-                // post_processing: clip_data_(); write: convert range, round half to even, clip.
                 y,
                 u: uv.0,
                 v: uv.1,
             }))
+        },
+    )
+}
+
+fn finish_with<T>(
+    parallel: bool,
+    hdr: &PictureHeader,
+    planes: &Planes,
+    rgb: impl FnOnce(&RgbPlanes) -> Result<T>,
+    yuv: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    if hdr.bit_depth != 8 && hdr.bit_depth != 10 {
+        return Err(Error::InvalidData("bit depth must be 8 or 10"));
+    }
+    match hdr.colour_transform {
+        ColourTransform::Bt709 => {
+            if (hdr.s_ver, hdr.s_hor) != (1, 1) {
+                return Err(Error::Unsupported(
+                    "RGB output from a chroma-subsampled source",
+                ));
+            }
+            rgb(&to_rgb_planes_owned_par(parallel, hdr, planes.clone())?)
         }
+        ColourTransform::None => yuv(),
         ColourTransform::Custom { .. } => Err(Error::Unsupported("user-defined colour transform")),
     }
+}
+
+pub(crate) fn finish_image(
+    parallel: bool,
+    hdr: &PictureHeader,
+    rendering: &RenderingInfo,
+    planes: &Planes,
+) -> Result<ImageBuf> {
+    let depth = hdr.bit_depth;
+    let storage = if depth == 8 {
+        SampleType::U8
+    } else {
+        SampleType::U16
+    };
+    let packing = sample_packing(storage, depth)?;
+    let cicp = rendering_cicp(rendering);
+    let hdr_metadata = output_hdr(rendering);
+    finish_with(
+        parallel,
+        hdr,
+        planes,
+        |rgb| {
+            let format = rgb_output_format(depth, cicp)?;
+            let (width, height) = (rgb.width as u32, rgb.height as u32);
+            let pixels = if depth == 8 {
+                let samples = quantize_rgb(parallel, rgb, depth, |v| v as u8)?;
+                PixelBuf::from_samples(samples, width, height, format)
+            } else {
+                let samples = quantize_rgb(parallel, rgb, depth, core::convert::identity)?;
+                PixelBuf::from_samples(samples, width, height, format)
+            }
+            .map_err(|_| Error::InvalidData("invalid RGB output buffer"))?;
+            let pixels = match cicp {
+                Some(cicp) => pixels.with_origin(ColorOrigin::from_cicp(cicp)),
+                None => pixels,
+            };
+            Ok(ImageBuf::from_primary(
+                pixels.with_hdr(hdr_metadata.clone()),
+            ))
+        },
+        || {
+            let make_plane = |plane: &Tensor<f32>, role, horizontal, vertical| {
+                let format = PlaneFormat::new(role, storage)
+                    .with_subsampling(horizontal, vertical)
+                    .try_with_packing(packing)
+                    .map_err(|_| Error::InvalidData("invalid YUV output packing"))?;
+                let (width, height) = (plane.w as u32, plane.h as u32);
+                let buf = if depth == 8 {
+                    let mut samples = sample_vec(plane.data.len())?;
+                    samples.resize(plane.data.len(), 0u8);
+                    write_plane(parallel, &plane.data, depth, &mut samples, |v| v as u8);
+                    PlaneBuf::from_samples(samples, width, height, format)
+                } else {
+                    let mut samples = sample_vec(plane.data.len())?;
+                    samples.resize(plane.data.len(), 0u16);
+                    write_plane(
+                        parallel,
+                        &plane.data,
+                        depth,
+                        &mut samples,
+                        core::convert::identity,
+                    );
+                    PlaneBuf::from_samples(samples, width, height, format)
+                };
+                buf.map_err(|_| Error::InvalidData("invalid YUV output plane"))
+            };
+            let (y, uv) = crate::decoder::stats::join2(
+                parallel,
+                || make_plane(&planes.y, PlaneRole::Y, 1, 1),
+                || {
+                    (
+                        make_plane(&planes.u, PlaneRole::Cb, hdr.s_hor, hdr.s_ver),
+                        make_plane(&planes.v, PlaneRole::Cr, hdr.s_hor, hdr.s_ver),
+                    )
+                },
+            );
+            let mut image = PlanarBuf::new(
+                planes.y.w as u32,
+                planes.y.h as u32,
+                alloc::vec![y?, uv.0?, uv.1?],
+            )
+            .map_err(|_| Error::InvalidData("invalid planar output geometry"))?;
+            if let Some(cicp) = cicp {
+                image = image
+                    .with_color(output_color(Some(cicp)))
+                    .with_matrix_coefficients(MatrixCoefficients::from_code(
+                        cicp.matrix_coefficients,
+                    ))
+                    .with_range_override(cicp_range(cicp))
+                    .with_origin(ColorOrigin::from_cicp(cicp));
+            }
+            if (hdr.s_ver, hdr.s_hor) == (2, 2)
+                && let Some(cicp) = rendering.cicp
+            {
+                let siting = match cicp.chroma420_sample_loc_type {
+                    0 => ChromaSiting::Left,
+                    1 => ChromaSiting::Center,
+                    2 => ChromaSiting::TopLeft,
+                    3 => ChromaSiting::Top,
+                    4 => ChromaSiting::BottomLeft,
+                    5 => ChromaSiting::Bottom,
+                    _ => ChromaSiting::Unknown,
+                };
+                image = image.with_chroma_siting(siting);
+            }
+            Ok(ImageBuf::from_primary(image.with_hdr(hdr_metadata.clone())))
+        },
+    )
+}
+
+pub(crate) fn rendering_cicp(rendering: &RenderingInfo) -> Option<Cicp> {
+    rendering.cicp.map(|c| {
+        Cicp::new(
+            c.colour_primaries,
+            c.transfer_characteristics,
+            c.matrix_coefficients,
+            c.full_range,
+        )
+    })
+}
+
+pub(crate) fn rgb_output_format(depth: u8, cicp: Option<Cicp>) -> Result<PixelFormat> {
+    let layout = match depth {
+        8 => SampleLayout::RGB8,
+        10 => rgb16_lsb_layout(10),
+        _ => return Err(Error::InvalidData("bit depth must be 8 or 10")),
+    };
+    PixelFormat::new(layout, output_color(cicp))
+        .map_err(|_| Error::InvalidData("invalid RGB output format"))
+}
+
+pub(crate) fn output_hdr(rendering: &RenderingInfo) -> HdrMetadata {
+    let light = rendering.clli.map(|c| {
+        ContentLightLevel::new(c.max_content_light_level, c.max_frame_average_light_level)
+    });
+    let mastering = rendering.mdcv.map(|m| {
+        let chromaticity = |(x, y)| [f32::from(x) / 50_000.0, f32::from(y) / 50_000.0];
+        MasteringDisplay::new(
+            m.primaries.map(chromaticity),
+            chromaticity(m.white_point),
+            m.max_luminance as f32 / 10_000.0,
+            m.min_luminance as f32 / 10_000.0,
+        )
+    });
+    HdrMetadata::new(light, mastering)
+}
+
+fn cicp_range(cicp: Cicp) -> SignalRange {
+    if cicp.full_range {
+        SignalRange::Full
+    } else {
+        SignalRange::Narrow
+    }
+}
+
+fn output_color(cicp: Option<Cicp>) -> ColorSpace {
+    if let Some(cicp) = cicp
+        && let (Some(primaries), Some(transfer)) = (
+            Primaries::from_cicp(cicp.color_primaries),
+            Transfer::from_cicp(cicp.transfer_characteristics),
+        )
+    {
+        return ColorSpace::rgb(primaries, transfer, cicp_range(cicp), AlphaMode::None, None);
+    }
+    ColorSpace::untagged(3, AlphaMode::None)
 }
 
 /// `ImageIO.write_png` quantisation: internal range → `[0, 2^depth - 1]`, round half to even.
@@ -408,6 +600,20 @@ pub(crate) fn quantize_par(parallel: bool, rgb: &RgbPlanes, bit_depth: u8) -> Re
     if bit_depth != 8 && bit_depth != 10 {
         return Err(Error::InvalidArgument("output bit depth must be 8 or 10"));
     }
+    Ok(RgbImage {
+        width: rgb.width,
+        height: rgb.height,
+        bit_depth,
+        data: quantize_rgb(parallel, rgb, bit_depth, core::convert::identity)?,
+    })
+}
+
+fn quantize_rgb<T: Default + Copy + Send>(
+    parallel: bool,
+    rgb: &RgbPlanes,
+    bit_depth: u8,
+    store: fn(u16) -> T,
+) -> Result<Vec<T>> {
     let max = ((1u32 << bit_depth) - 1) as f32;
     let q = |x: f32| -> u16 {
         convert_range(x, 255.0, max)
@@ -420,21 +626,22 @@ pub(crate) fn quantize_par(parallel: bool, rgb: &RgbPlanes, bit_depth: u8) -> Re
             + crate::mem::vec_bytes(&rgb.g)
             + crate::mem::vec_bytes(&rgb.b),
     );
-    let mut data = alloc::vec![0u16; rgb.r.len() * 3];
+    let len = rgb
+        .r
+        .len()
+        .checked_mul(3)
+        .ok_or(Error::LimitExceeded("RGB output size overflow"))?;
+    let mut data = sample_vec(len)?;
+    data.resize(len, T::default());
     let _data_charge = crate::mem::Charge::of_vec(&data);
     crate::decoder::stats::for_each_chunk(parallel, &mut data, 16384 * 3, |i, chunk| {
         let base = i * 16384;
         for (j, d) in chunk.as_chunks_mut::<3>().0.iter_mut().enumerate() {
             let p = base + j;
-            d.copy_from_slice(&[q(rgb.r[p]), q(rgb.g[p]), q(rgb.b[p])]);
+            d.copy_from_slice(&[store(q(rgb.r[p])), store(q(rgb.g[p])), store(q(rgb.b[p]))]);
         }
     });
-    Ok(RgbImage {
-        width: rgb.width,
-        height: rgb.height,
-        bit_depth,
-        data,
-    })
+    Ok(data)
 }
 
 #[cfg(test)]
@@ -467,6 +674,79 @@ mod tests {
             y: mk(yh, yw, 3),
             u: mk(ch, cw, 11),
             v: mk(ch, cw, 17),
+        }
+    }
+
+    #[test]
+    fn native_planar_codes_and_rendering_metadata() {
+        let mut header = hdr();
+        header.colour_transform = ColourTransform::None;
+        header.bit_depth = 10;
+        (header.s_ver, header.s_hor) = (2, 2);
+        let planes = Planes {
+            y: Tensor::from_vec(1, 2, 3, alloc::vec![0., 255., 127.5, 63.75, 191.25, 255.])
+                .unwrap(),
+            u: Tensor::from_vec(1, 1, 2, alloc::vec![0., 63.75]).unwrap(),
+            v: Tensor::from_vec(1, 1, 2, alloc::vec![191.25, 255.]).unwrap(),
+        };
+        let rendering = RenderingInfo {
+            cicp: Some(crate::header::Cicp {
+                colour_primaries: 9,
+                transfer_characteristics: 16,
+                matrix_coefficients: 9,
+                full_range: false,
+                chroma420_sample_loc_type: 2,
+            }),
+            mdcv: Some(crate::header::Mdcv {
+                primaries: [(34000, 16000), (13250, 34500), (7500, 3000)],
+                white_point: (15635, 16450),
+                max_luminance: 10_000_000,
+                min_luminance: 50,
+            }),
+            clli: Some(crate::header::Clli {
+                max_content_light_level: 1000,
+                max_frame_average_light_level: 400,
+            }),
+            ..RenderingInfo::default()
+        };
+        let image = finish_image(false, &header, &rendering, &planes).unwrap();
+        let planar = image.as_view().primary().into_planar().unwrap();
+        assert_eq!(planar.size(), (3, 2));
+        assert_eq!(planar.chroma_siting(), ChromaSiting::TopLeft);
+        assert_eq!(planar.matrix_coefficients().unwrap().code(), 9);
+        assert_eq!(planar.effective_range(), Some(SignalRange::Narrow));
+        assert_eq!(
+            planar.origin().unwrap().cicp(),
+            Some(Cicp::BT2100_PQ_YCBCR_LIMITED)
+        );
+        let metadata = planar.hdr_ref().unwrap();
+        assert_eq!(
+            metadata.content_light_level,
+            Some(ContentLightLevel::new(1000, 400))
+        );
+        let mastering = metadata.mastering.unwrap();
+        assert_eq!(mastering.primaries_xy[0], [0.68, 0.32]);
+        assert_eq!(mastering.white_point_xy, [0.3127, 0.329]);
+        assert_eq!(
+            (mastering.max_luminance, mastering.min_luminance),
+            (1000., 0.005)
+        );
+        for (role, expected) in [
+            (PlaneRole::Y, &[0, 1023, 512, 256, 767, 1023][..]),
+            (PlaneRole::Cb, &[0, 256][..]),
+            (PlaneRole::Cr, &[767, 1023][..]),
+        ] {
+            let plane = planar.plane_by_role(role).unwrap();
+            assert_eq!(plane.format().sample(), SampleType::U16);
+            assert_eq!(plane.format().packing(), zenpixels::BitPacking::U10_LSB);
+            let codes = plane.rows().flat_map(|row| {
+                row.as_chunks::<2>()
+                    .0
+                    .iter()
+                    .copied()
+                    .map(u16::from_ne_bytes)
+            });
+            assert!(codes.eq(expected.iter().copied()), "{role:?}");
         }
     }
 

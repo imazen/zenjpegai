@@ -4,6 +4,8 @@
 
 ### Fixed
 
+- Independent-region decode estimates use the extended synthesis tile geometry and account
+  for tile working sets that can stay live during nested Rayon work.
 - `decode_ref` chroma-subsampled vectors were failing `y.psi` by ~1.9–3.0 — **the stored
   reference dumps were stale, not a decoder defect.** A fresh `dump_decode.py` on the current
   `stream.bits` produces luma tensors matching our decode exactly (deterministic across
@@ -12,11 +14,22 @@
   dumps; `decode_ref` is now 50/50. Also fixed `estimate_memory`'s `tools`-arg call in
   `fuzz/fuzz_targets/common.rs`.
 
+- Fill residual variance scaling blocks directly. This removes one temporary
+  allocation per channel and handles empty planes without panicking.
+
 ### QUEUED BREAKING CHANGES
 <!-- Breaking changes that will ship together in the next major (or minor for 0.x) release. -->
 - `EncodeParams` no longer derives `Eq` (the new `eicci` config carries `f32` loss weights).
 
 ### Added
+
+- `Decoder::decode_image` and `Encoder::encode_image` use zenpixels for native packed RGB
+  and planar YUV. Decode keeps 10-bit codes in the low bits of `u16`, carries available
+  color signaling, and shares its output path with the RGB zencodec adapter. Existing
+  `RgbImage`, `YuvImage` and `Picture` callers can continue using their current methods.
+- The zencodec adapter predicts the displayed RGB dimensions, effective precision and
+  color format. Source metadata retains the original CICP, and requests for RGB output
+  from YUV streams fail before decoding.
 
 - `EncodeParams::clipping` / `--clipping`: the reference's `clipping_mode` — apply the
   checkpoint's `clip_thres` per-channel clamp after every analysis and hyper-encoder conv

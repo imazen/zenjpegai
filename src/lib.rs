@@ -72,6 +72,7 @@ pub(crate) mod model;
 pub mod nn;
 #[cfg(not(feature = "unstable-internals"))]
 pub(crate) mod nn;
+mod pixels;
 #[cfg(feature = "unstable-internals")]
 pub mod tensor;
 #[cfg(not(feature = "unstable-internals"))]
@@ -104,3 +105,6 @@ pub use mem::MemoryWatch;
 // those two methods would take a type callers could not name.
 #[cfg(feature = "std")]
 pub use nn::fast::Engine;
+
+/// Image buffers and views accepted and returned by the native image API.
+pub use zenpixels;

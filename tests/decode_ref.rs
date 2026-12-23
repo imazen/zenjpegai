@@ -116,6 +116,82 @@ fn check(name: &str) {
     );
 }
 
+#[test]
+fn native_output_matches_reference_samples() {
+    use zenpixels::{ImageSignalView, PlaneRole, SampleType};
+
+    let decoder = zenjpegai::Decoder::new(ref_root().join("models"));
+    for (name, depth, factors) in [
+        ("img30_base_off_bpp050", 8, None),
+        ("img30yuv444_base_off_bpp050", 8, Some((1, 1))),
+        ("img30yuv422_base_off_bpp050", 8, Some((2, 1))),
+        ("img30yuv420b10_base_off_bpp050", 10, Some((2, 2))),
+    ] {
+        let dir = vector_dir(name);
+        let stream = std::fs::read(dir.join("stream.bits")).unwrap();
+        let dump = load_dump(&dir);
+        let [a, b, c] =
+            ["out.a", "out.b", "out.c"].map(|key| quantize_plane(&dump[key].f32(), depth));
+        let mut actual = Vec::new();
+        let mut append = |row: &[u8], storage| match storage {
+            SampleType::U8 => actual.extend(row.iter().copied().map(u16::from)),
+            SampleType::U16 => actual.extend(
+                row.as_chunks::<2>()
+                    .0
+                    .iter()
+                    .copied()
+                    .map(u16::from_ne_bytes),
+            ),
+            _ => panic!("{name}: invalid sample storage"),
+        };
+        let image = decoder.decode_image(&stream).unwrap();
+        let expected = match (image.as_view().primary(), factors) {
+            (ImageSignalView::Packed(pixels), None) => {
+                assert_eq!(pixels.format().layout().effective_bits(), depth);
+                for row in pixels.rows() {
+                    append(row, pixels.format().layout().sample());
+                }
+                a.into_iter()
+                    .zip(b)
+                    .zip(c)
+                    .flat_map(|((r, g), b)| [r, g, b])
+                    .collect()
+            }
+            (ImageSignalView::Planar(planar), Some(factors)) => {
+                for role in [PlaneRole::Y, PlaneRole::Cb, PlaneRole::Cr] {
+                    let plane = planar.plane_by_role(role).unwrap();
+                    let format = plane.format();
+                    assert_eq!(
+                        format.subsampling_divisors(),
+                        if role == PlaneRole::Y {
+                            (1, 1)
+                        } else {
+                            factors
+                        }
+                    );
+                    assert_eq!(format.packing().code_bits(format.sample()), depth);
+                    for row in plane.rows() {
+                        append(row, format.sample());
+                    }
+                }
+                [a, b, c].concat()
+            }
+            _ => panic!("{name}: unexpected native image layout"),
+        };
+        assert_eq!(actual.len(), expected.len(), "{name}");
+        let mut differing = 0;
+        for (actual, expected) in actual.into_iter().zip(&expected) {
+            let diff = actual.abs_diff(*expected);
+            assert!(diff <= 1, "{name}: sample differs by {diff}");
+            differing += usize::from(diff != 0);
+        }
+        assert!(
+            differing * 5000 < expected.len(),
+            "{name}: {differing} samples differ"
+        );
+    }
+}
+
 /// Latents, reconstructed planes, and the finished picture against the dump; returns our
 /// quantised output samples.
 fn check_dump(

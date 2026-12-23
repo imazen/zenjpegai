@@ -4,6 +4,7 @@
 //! reference tests use). Each case encodes at a fixed model/operating point and
 //! decodes back, asserting the output format matches the source's
 //! (`to_format_` / `to_source_format_par` coded→source on the decode side).
+#![cfg(feature = "reference-tests")]
 
 mod common;
 
@@ -98,6 +99,129 @@ fn rgb_sources_roundtrip_to_rgb() {
     };
     assert_eq!((r.width, r.height), (96, 72));
     assert_eq!(r.data.len(), 96 * 72 * 3);
+}
+
+#[test]
+fn native_padded_rgb10_encodes_the_same_codes() {
+    use zenpixels::{BitPacking, ImageView, PixelBuf, PixelFormat, PixelRect, SampleLayout};
+
+    let (w, h) = (97, 65);
+    let SourceImage::Rgb(legacy) = rgb(w, h, 10) else {
+        unreachable!()
+    };
+    let padded_width = w + 3;
+    let stride = padded_width * 3;
+    let mut padded = vec![0xffff; stride * h];
+    for (out, input) in padded
+        .chunks_exact_mut(stride)
+        .zip(legacy.data.chunks_exact(w * 3))
+    {
+        for (out, &code) in out.iter_mut().zip(input) {
+            *out = code | 0xfc00;
+        }
+    }
+    let layout = SampleLayout::RGB16
+        .try_with_packing(BitPacking::U10_LSB)
+        .unwrap();
+    let format = PixelFormat::RGB16_SRGB.with_layout(layout).unwrap();
+    let padded = PixelBuf::from_samples(padded, padded_width as u32, h as u32, format).unwrap();
+    let view = padded
+        .crop_view(PixelRect::new(0, 0, w as u32, h as u32))
+        .unwrap();
+    let encoder = Encoder::new(models());
+    let params = EncodeParams::default();
+    let expected = encoder.encode(legacy, params).unwrap();
+    let stream = encoder
+        .encode_image(ImageView::from_primary(view), params)
+        .unwrap();
+    assert_eq!(stream, expected);
+
+    let decoder = Decoder::new(models());
+    let expected = decoder.decode(&expected).unwrap();
+    let decoded = decoder.decode_image(&stream).unwrap();
+    let pixels = decoded.as_view().primary().into_packed().unwrap();
+    assert_eq!(pixels.format().layout(), layout);
+    assert_eq!(pixels.size(), (w as u32, h as u32));
+    let samples = pixels.rows().flat_map(|row| {
+        row.as_chunks::<2>()
+            .0
+            .iter()
+            .copied()
+            .map(u16::from_ne_bytes)
+    });
+    assert!(samples.eq(expected.data));
+}
+
+#[test]
+fn native_padded_planar_preserves_roles_and_subsampling() {
+    use zenpixels::{
+        ImageView, PlanarView, PlaneFormat, PlaneRole, PlaneView, SampleStride, SampleType,
+    };
+
+    let (w, h) = (97, 65);
+    let SourceImage::Yuv(legacy) = yuv(w, h, (2, 2), 8) else {
+        unreachable!()
+    };
+    let (cw, ch) = (legacy.chroma_width, legacy.chroma_height);
+    let padded = |data: &[u16], width: usize, pad: usize| {
+        let mut out = Vec::new();
+        for row in data.chunks_exact(width) {
+            out.extend(row.iter().map(|&v| v as u8));
+            out.extend(std::iter::repeat_n(0xff, pad));
+        }
+        out
+    };
+    let (y, cb, cr) = (
+        padded(&legacy.y, w, 3),
+        padded(&legacy.u, cw, 2),
+        padded(&legacy.v, cw, 7),
+    );
+    let plane = |data, width, height, pad, role, div| {
+        PlaneView::from_samples_strided(
+            data,
+            width as u32,
+            height as u32,
+            SampleStride(width + pad),
+            PlaneFormat::new(role, SampleType::U8).with_subsampling(div, div),
+        )
+        .unwrap()
+    };
+    let view = PlanarView::new(
+        w as u32,
+        h as u32,
+        &[
+            plane(&cr, cw, ch, 7, PlaneRole::Cr, 2),
+            plane(&cb, cw, ch, 2, PlaneRole::Cb, 2),
+            plane(&y, w, h, 3, PlaneRole::Y, 1),
+        ],
+    )
+    .unwrap();
+
+    let encoder = Encoder::new(models());
+    let params = EncodeParams::default();
+    let expected = encoder.encode(legacy, params).unwrap();
+    let stream = encoder
+        .encode_image(ImageView::from_primary(view), params)
+        .unwrap();
+    assert_eq!(stream, expected);
+
+    let decoder = Decoder::new(models());
+    let picture = decoder.decode_image(&stream).unwrap();
+    let planar = picture.as_view().primary().into_planar().unwrap();
+    let Picture::Yuv(expected) = decoder.decode_picture(&stream).unwrap() else {
+        unreachable!()
+    };
+    for (role, values, dims, subsampling) in [
+        (PlaneRole::Y, expected.y, (w, h), (1, 1)),
+        (PlaneRole::Cb, expected.u, (cw, ch), (2, 2)),
+        (PlaneRole::Cr, expected.v, (cw, ch), (2, 2)),
+    ] {
+        let plane = planar.plane_by_role(role).unwrap();
+        assert_eq!((plane.width() as usize, plane.height() as usize), dims);
+        assert_eq!(plane.format().subsampling_divisors(), subsampling);
+        assert_eq!(plane.format().sample(), SampleType::U8);
+        assert!(plane.rows().flatten().copied().map(u16::from).eq(values));
+    }
 }
 
 /// The upstream asymmetry documented above: 16-bit sources encode
