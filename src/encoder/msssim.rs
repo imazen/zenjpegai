@@ -17,6 +17,9 @@
 //! product `prod(cs_i ** w_i) * ssim_5 ** w_5`, and `gaussian_filter` skipping a spatial dim
 //! below the window size.
 
+#[cfg(not(feature = "std"))]
+use crate::float_ext::FloatExt;
+
 use alloc::vec::Vec;
 
 use crate::error::{Error, Result};

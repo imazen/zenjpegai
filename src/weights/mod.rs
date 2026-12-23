@@ -573,7 +573,22 @@ mod tests {
         pkl.push(b'.'); // STOP
 
         let bytes = make_stored_zip(&[("archive/data.pkl", &pkl), ("archive/data/0", &[0u8; 4])]);
-        let ck = Checkpoint::parse(&bytes).unwrap();
+        assert_clip_thres(&bytes);
+
+        // Check the independently generated pickle and ZIP alongside the handwritten archive.
+        let hex: String = include_str!("fixtures/clip_test.pth.hex")
+            .split_whitespace()
+            .collect();
+        let bytes: Vec<u8> = (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+            .collect();
+        let ck = assert_clip_thres(&bytes);
+        assert_eq!(ck.f32("conv1.weight").unwrap().data, vec![0.25]);
+    }
+
+    fn assert_clip_thres(bytes: &[u8]) -> Checkpoint<'_> {
+        let ck = Checkpoint::parse(bytes).unwrap();
         assert_eq!(
             ck.list("clip_thres.E1B.MinList"),
             Some(vec![-1.5; 160].as_slice())
@@ -589,5 +604,6 @@ mod tests {
         // The regular state dict is untouched by the flatten.
         assert!(ck.contains("conv1.weight"));
         assert_eq!(ck.int("epoch"), Some(3));
+        ck
     }
 }
