@@ -18,14 +18,14 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-use zenjpegai::container::{Codestream, Marker, split_threads};
-use zenjpegai::decoder::{self, Decoder};
-use zenjpegai::header::{PictureHeader, RenderingInfo, ToolHeader};
-use zenjpegai::mans::AnsTables;
-use zenjpegai::model::{CommonModel, ModelSource};
-use zenjpegai::nn::fast::{Engine, Tier};
-use zenjpegai::weights::Checkpoint;
-use zenjpegai::{Error, Limits};
+use jpegai::container::{Codestream, Marker, split_threads};
+use jpegai::decoder::{self, Decoder};
+use jpegai::header::{PictureHeader, RenderingInfo, ToolHeader};
+use jpegai::mans::AnsTables;
+use jpegai::model::{CommonModel, ModelSource};
+use jpegai::nn::fast::{Engine, Tier};
+use jpegai::weights::Checkpoint;
+use jpegai::{Error, Limits};
 
 // ---------------------------------------------------------------------------
 // Cancellation token: stops after a fixed number of `check()` calls.
@@ -172,7 +172,11 @@ fn conv_t(t: &mut Vec<TensorSpec>, pfx: &str, i: usize, o: usize, k: usize) {
 /// `ResAU`: grouped 3x3 `conv` + 1x1 `conv2`, both bias-free. `groups` must
 /// divide `c`; group count is read from the weight's dim 1.
 fn res_au(t: &mut Vec<TensorSpec>, pfx: &str, c: usize, groups: usize) {
-    t.push(f32_t(&format!("{pfx}.conv.weight"), &[c, c / groups, 3, 3], 0.0));
+    t.push(f32_t(
+        &format!("{pfx}.conv.weight"),
+        &[c, c / groups, 3, 3],
+        0.0,
+    ));
     t.push(f32_t(&format!("{pfx}.conv2.weight"), &[c, c, 1, 1], 0.0));
 }
 
@@ -475,11 +479,11 @@ pub fn run_container_headers(data: &[u8]) {
         let _ = headers.tools.write(&headers.picture);
         let _ = headers.rendering.write();
         for op in [
-            zenjpegai::header::OperatingPoint::Sop,
-            zenjpegai::header::OperatingPoint::Bop,
-            zenjpegai::header::OperatingPoint::Hop,
+            jpegai::header::OperatingPoint::Sop,
+            jpegai::header::OperatingPoint::Bop,
+            jpegai::header::OperatingPoint::Hop,
         ] {
-            let _ = zenjpegai::estimate_memory(&headers.picture, &headers.tools, op);
+            let _ = jpegai::estimate_memory(&headers.picture, &headers.tools, op);
         }
     }
     // Thread splits are the framing the entropy stage relies on: probe each
@@ -521,8 +525,7 @@ pub fn run_entropy(data: &[u8]) {
         .unwrap_or(0) as u32;
     match sel % 4 {
         0 => {
-            let _ =
-                decoder::decode_entropy_stage(tables(), &cs, &hdr, [&models[0], &models[1]]);
+            let _ = decoder::decode_entropy_stage(tables(), &cs, &hdr, [&models[0], &models[1]]);
         }
         1 => {
             let _ = decoder::decode_entropy_stage_with(

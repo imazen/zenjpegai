@@ -7,10 +7,10 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Instant;
 
-use zenjpegai::header::OperatingPoint;
-use zenjpegai::model::{self, ModelDir};
-use zenjpegai::nn::fast::{Engine, Tier};
-use zenjpegai::weights::packed::{PackedBundle, Recorder};
+use jpegai::header::OperatingPoint;
+use jpegai::model::{self, ModelDir};
+use jpegai::nn::fast::{Engine, Tier};
+use jpegai::weights::packed::{PackedBundle, Recorder};
 
 /// The upstream licence travels inside every bundle: the weights are upstream's.
 const UPSTREAM_NOTICE: &str = concat!(
@@ -18,11 +18,9 @@ const UPSTREAM_NOTICE: &str = concat!(
     "repacked without modification by zenjpegai.\n\n",
     include_str!("../../upstream-notices/LICENSE")
 );
+use jpegai::zenpixels::{ImageBuf, ImageSignal, PixelBuf, PixelFormat, SampleLayout, SampleType};
+use jpegai::{Decoder, EncodeParams, Encoder};
 use zencodec::encode::{EncodeJob, Encoder as _, EncoderConfig as _};
-use zenjpegai::zenpixels::{
-    ImageBuf, ImageSignal, PixelBuf, PixelFormat, SampleLayout, SampleType,
-};
-use zenjpegai::{Decoder, EncodeParams, Encoder};
 
 const USAGE: &str = "\
 zenjpegai - JPEG AI (ISO/IEC 6048) codec
@@ -120,7 +118,7 @@ struct Args {
     only: Option<String>,
     beta_disp: i32,
     bpp: Option<f64>,
-    rate_estimate: zenjpegai::encoder::RateEstimate,
+    rate_estimate: jpegai::encoder::RateEstimate,
     c_ver: Option<u8>,
     c_hor: Option<u8>,
     diff_display: (u8, u8),
@@ -128,20 +126,20 @@ struct Args {
     grfs: bool,
     lsbs: bool,
     lef: bool,
-    eicci: Option<zenjpegai::encoder::EicciConfig>,
+    eicci: Option<jpegai::encoder::EicciConfig>,
     efe_linear: bool,
     efe_dctif_only: bool,
     efe_nonlinear: bool,
     tools_on: bool,
     ans_threads: u8,
-    regions: Option<zenjpegai::encoder::RegionMode>,
+    regions: Option<jpegai::encoder::RegionMode>,
     rdlr: bool,
     clipping: bool,
     uv_beta_search: bool,
     /// `numIteYChroma` — chroma RDLR iterations (`RDLRCompUV`).
     num_ite_uv: usize,
     num_ite_z: usize,
-    precision: zenjpegai::nn::fast::Precision,
+    precision: jpegai::nn::fast::Precision,
     num_chs: Option<(u16, u16)>,
     quality_map: Option<PathBuf>,
     qp_map: Option<String>,
@@ -169,7 +167,7 @@ fn parse_args() -> Result<Args, String> {
         only: None,
         beta_disp: 0,
         bpp: None,
-        rate_estimate: zenjpegai::encoder::RateEstimate::Coded,
+        rate_estimate: jpegai::encoder::RateEstimate::Coded,
         c_ver: None,
         c_hor: None,
         diff_display: (0, 0),
@@ -189,7 +187,7 @@ fn parse_args() -> Result<Args, String> {
         uv_beta_search: false,
         num_ite_uv: 0,
         num_ite_z: 0,
-        precision: zenjpegai::nn::fast::Precision::Exact,
+        precision: jpegai::nn::fast::Precision::Exact,
         num_chs: None,
         quality_map: None,
         qp_map: None,
@@ -223,7 +221,7 @@ fn parse_args() -> Result<Args, String> {
                 let id: usize = value("--model")?
                     .parse()
                     .map_err(|e| format!("--model: {e}"))?;
-                if id >= zenjpegai::model::MODEL_BETAS.len() {
+                if id >= jpegai::model::MODEL_BETAS.len() {
                     return Err(format!("--model: {id} is not one of 0..=3"));
                 }
                 a.model_ids.push(id);
@@ -238,8 +236,8 @@ fn parse_args() -> Result<Args, String> {
             "--out" => a.out = Some(PathBuf::from(value("--out")?)),
             "--regions" => {
                 a.regions = Some(match value("--regions")?.as_str() {
-                    "dependent" => zenjpegai::encoder::RegionMode::Dependent,
-                    "independent" => zenjpegai::encoder::RegionMode::Independent,
+                    "dependent" => jpegai::encoder::RegionMode::Dependent,
+                    "independent" => jpegai::encoder::RegionMode::Independent,
                     other => return Err(format!("--regions: unknown mode `{other}`")),
                 });
             }
@@ -266,9 +264,9 @@ fn parse_args() -> Result<Args, String> {
             "--eicci-loss" => {
                 let cfg = a.eicci.get_or_insert_with(Default::default);
                 cfg.loss = match value("--eicci-loss")?.as_str() {
-                    "mse" => zenjpegai::encoder::EicciLoss::Mse,
-                    "ms-ssim" => zenjpegai::encoder::EicciLoss::MsSsim,
-                    "mixed" => zenjpegai::encoder::EicciLoss::Mixed,
+                    "mse" => jpegai::encoder::EicciLoss::Mse,
+                    "ms-ssim" => jpegai::encoder::EicciLoss::MsSsim,
+                    "mixed" => jpegai::encoder::EicciLoss::Mixed,
                     other => return Err(format!("--eicci-loss: unknown loss `{other}`")),
                 };
             }
@@ -302,8 +300,8 @@ fn parse_args() -> Result<Args, String> {
             }
             "--rate-estimate" => {
                 a.rate_estimate = match value("--rate-estimate")?.as_str() {
-                    "coded" => zenjpegai::encoder::RateEstimate::Coded,
-                    "likelihood" => zenjpegai::encoder::RateEstimate::Likelihood,
+                    "coded" => jpegai::encoder::RateEstimate::Coded,
+                    "likelihood" => jpegai::encoder::RateEstimate::Likelihood,
                     other => return Err(format!("--rate-estimate: unknown mode `{other}`")),
                 };
             }
@@ -337,8 +335,8 @@ fn parse_args() -> Result<Args, String> {
             }
             "--precision" => {
                 a.precision = match value("--precision")?.as_str() {
-                    "exact" => zenjpegai::nn::fast::Precision::Exact,
-                    "fast" => zenjpegai::nn::fast::Precision::Approximate,
+                    "exact" => jpegai::nn::fast::Precision::Exact,
+                    "fast" => jpegai::nn::fast::Precision::Approximate,
                     other => return Err(format!("--precision: unknown mode '{other}'")),
                 };
             }
@@ -408,7 +406,7 @@ fn run() -> Result<(), String> {
                 .ok_or("no checkpoint directory: pass --models or set ZENJPEGAI_MODELS")?;
             let out = args.out.ok_or("pack-models needs --out <file>")?;
             let ids = if args.model_ids.is_empty() {
-                (0..zenjpegai::model::MODEL_BETAS.len()).collect()
+                (0..jpegai::model::MODEL_BETAS.len()).collect()
             } else {
                 args.model_ids
             };
@@ -494,18 +492,18 @@ fn run() -> Result<(), String> {
             };
             let engine = Engine::with(tier, !args.single_thread && cfg!(feature = "parallel"));
             if let Some(mb) = args.pool_mb {
-                zenjpegai::nn::fast::set_pool_limit(mb << 20);
+                jpegai::nn::fast::set_pool_limit(mb << 20);
             }
             let bytes = std::fs::read(input).map_err(|e| format!("{input}: {e}"))?;
             // `read_file`: ".yuv" is planar YUV, size/depth/format from the file name;
             // anything else is PNG.
             let image = if input.to_lowercase().ends_with("yuv") {
                 ImageBuf::from_primary(
-                    zenjpegai::encoder::read_yuv(input, &bytes).map_err(|e| format!("{e:?}"))?,
+                    jpegai::encoder::read_yuv(input, &bytes).map_err(|e| format!("{e:?}"))?,
                 )
             } else {
                 ImageBuf::from_primary(
-                    zenjpegai::encoder::read_png(&bytes).map_err(|e| format!("{e:?}"))?,
+                    jpegai::encoder::read_png(&bytes).map_err(|e| format!("{e:?}"))?,
                 )
             };
             // The tool set comes from `EncodeParams::tools_on` itself, so a tool added to
@@ -562,20 +560,20 @@ fn run() -> Result<(), String> {
                     let parse_i = |s: &str| s.parse::<i32>();
                     let parse_u = |s: &str| s.parse::<usize>();
                     let m = if spec == "variance" {
-                        let (input, _, _) = zenjpegai::encoder::preprocess(
+                        let (input, _, _) = jpegai::encoder::preprocess(
                             image.as_view(),
                             params.c_ver,
                             params.c_hor,
                         )
                         .map_err(|e| format!("{e:?}"))?;
                         let luma = input.luma;
-                        zenjpegai::tools::qualmap::QualityMap::from_variance(&luma, 16)
+                        jpegai::tools::qualmap::QualityMap::from_variance(&luma, 16)
                     } else if let Some(body) = spec.strip_prefix("noise:") {
                         let p: Vec<&str> = body.split(',').collect();
                         if p.len() != 3 {
                             return Err("--qp-map noise:<block>,<min>,<max>".into());
                         }
-                        zenjpegai::tools::qualmap::QualityMap::from_noise(
+                        jpegai::tools::qualmap::QualityMap::from_noise(
                             parse_u(p[0]).map_err(|_| "--qp-map noise: bad block")?,
                             parse_i(p[1]).map_err(|_| "--qp-map noise: bad min")?,
                             parse_i(p[2]).map_err(|_| "--qp-map noise: bad max")?,
@@ -595,7 +593,7 @@ fn run() -> Result<(), String> {
                             }
                             rois.push((p[0], p[1], p[2], p[3]));
                         }
-                        zenjpegai::tools::qualmap::QualityMap::from_roi_rects(&rois, h, w)
+                        jpegai::tools::qualmap::QualityMap::from_roi_rects(&rois, h, w)
                     } else {
                         return Err(
                             "--qp-map: `variance`, `noise:<block>,<min>,<max>` or `roi:<x>,<y>,<wid>,<hei>;...`"
@@ -611,20 +609,15 @@ fn run() -> Result<(), String> {
                 (None, None) => None,
                 (None, Some(path)) => {
                     let bytes = std::fs::read(path).map_err(|e| format!("{path:?}: {e}"))?;
-                    let mask =
-                        zenjpegai::encoder::read_png(&bytes).map_err(|e| format!("{e:?}"))?;
+                    let mask = jpegai::encoder::read_png(&bytes).map_err(|e| format!("{e:?}"))?;
                     Some(
-                        zenjpegai::QualityMap::from_roi_mask(
-                            mask.as_view(),
-                            latent_hw.0,
-                            latent_hw.1,
-                        )
-                        .map_err(|e| format!("{e:?}"))?,
+                        jpegai::QualityMap::from_roi_mask(mask.as_view(), latent_hw.0, latent_hw.1)
+                            .map_err(|e| format!("{e:?}"))?,
                     )
                 }
             };
             let encoder = Encoder::with_engine(models, engine)
-                .budget(args.memory_budget.map(zenjpegai::MemoryBudget::new));
+                .budget(args.memory_budget.map(jpegai::MemoryBudget::new));
             let mut stream = Vec::new();
             for run in 0..args.repeat.max(1) {
                 let t = Instant::now();
@@ -715,7 +708,7 @@ fn run() -> Result<(), String> {
             let engine = Engine::with(tier, !args.single_thread && cfg!(feature = "parallel"));
             let stream = std::fs::read(input).map_err(|e| format!("{input}: {e}"))?;
             if let Some(mb) = args.pool_mb {
-                zenjpegai::nn::fast::set_pool_limit(mb << 20);
+                jpegai::nn::fast::set_pool_limit(mb << 20);
             }
             let decoder = if models.is_file() {
                 let bytes = std::fs::read(&models).map_err(|e| format!("{models:?}: {e}"))?;
@@ -726,7 +719,7 @@ fn run() -> Result<(), String> {
             }
             .operating_point(args.op)
             .max_channels(args.max_channels.0, args.max_channels.1)
-            .budget(args.memory_budget.map(zenjpegai::MemoryBudget::new));
+            .budget(args.memory_budget.map(jpegai::MemoryBudget::new));
             let mut image = None;
             for run in 0..args.repeat.max(1) {
                 let t = Instant::now();
@@ -866,7 +859,7 @@ fn write_png(mut pixels: PixelBuf) -> Result<Vec<u8>, String> {
 /// `decode --stats`: one `run<TAB>stage<TAB>ms` row per measured section, on stderr so it
 /// mixes freely with `--time`. Per-component sections carry the component index; their task
 /// times overlap when the pool is in use (they can sum past `chains`).
-fn print_decode_stats(run: usize, s: &zenjpegai::DecodeStats) {
+fn print_decode_stats(run: usize, s: &jpegai::DecodeStats) {
     let ms = |d: std::time::Duration| d.as_secs_f64() * 1e3;
     let row = |name: &str, d: std::time::Duration| {
         eprintln!("{run}\t{name}\t{:.4}", ms(d));
@@ -906,7 +899,7 @@ fn print_decode_stats(run: usize, s: &zenjpegai::DecodeStats) {
 }
 
 /// `--memory-report`: the cumulative tracked-heap counters, `name<TAB>bytes` on stderr.
-fn print_memory_report(r: &zenjpegai::MemoryReport) {
+fn print_memory_report(r: &jpegai::MemoryReport) {
     eprintln!("tracked_peak_bytes\t{}", r.tracked_peak_bytes);
     eprintln!("tracked_live_bytes\t{}", r.tracked_live_bytes);
     eprintln!("pool_bytes\t{}", r.pool_bytes);
@@ -929,7 +922,7 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use zenjpegai::zenpixels::{
+    use jpegai::zenpixels::{
         BitPacking, Cicp, ColorSpace, ContentLightLevel, HdrMetadata, MasteringDisplay, Primaries,
         Transfer,
     };
@@ -981,7 +974,7 @@ mod tests {
                 .iter()
                 .map(|&v| (f64::from(v) * 65535.0 / 1023.0).round() as u16);
             assert!(full_codes.into_iter().eq(expansion));
-            let restored = zenjpegai::encoder::read_png(&png).unwrap();
+            let restored = jpegai::encoder::read_png(&png).unwrap();
             assert_eq!(restored.format().layout(), layout);
             assert_eq!(restored.hdr(), hdr);
             assert_eq!(restored.as_view().row(0), input.as_view().row(0));

@@ -73,7 +73,7 @@ impl Decoder {
         Self::with_source(Box::new(ModelDir::new(models_dir)), engine)
     }
 
-    /// Decoder over any checkpoint source, e.g. a [`crate::model::ModelBundle`] held in memory.
+    /// Decoder over any checkpoint source, e.g. a `ModelBundle` held in memory.
     pub fn with_source(models: Box<dyn ModelSource + Send + Sync>, engine: Engine) -> Self {
         Self {
             models,
@@ -113,7 +113,7 @@ impl Decoder {
     /// before starting (default: none — decode whenever called). One `MemoryBudget` shared by
     /// several decoders bounds their *combined* heap: a call whose estimate does not fit
     /// waits (FIFO, cancellation-aware) or fails fast, per the budget's policy. See
-    /// [`crate::decoder::budget`].
+    /// [`crate::MemoryBudget`].
     pub fn budget(mut self, budget: Option<MemoryBudget>) -> Self {
         self.budget = budget;
         self

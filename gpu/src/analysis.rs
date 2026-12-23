@@ -1,15 +1,15 @@
 //! The analysis transforms (input planes -> latents) on the GPU: BOP and HOP.
 //!
-//! Layer structure and tensor names mirror `zenjpegai::model::analysis`: the
+//! Layer structure and tensor names mirror `jpegai::model::analysis`: the
 //! trunk is `[pad -> conv3x3_s2 -> ResAu] x3` (HOP inserts a TAM before the
 //! second conv and a CAB before the third), the primary then pads, applies a
 //! fourth stride-2 conv and a 1x1; the secondary drops the fourth conv.
 
 use std::sync::Arc;
 
-use zenjpegai::header::OperatingPoint;
-use zenjpegai::model::{ModelSource, analysis_path};
-use zenjpegai::weights::Checkpoint;
+use jpegai::header::OperatingPoint;
+use jpegai::model::{ModelSource, analysis_path};
+use jpegai::weights::Checkpoint;
 
 use crate::context::GpuContext;
 use crate::error::{GpuError, Result};
@@ -17,7 +17,7 @@ use crate::layers::GpuConv;
 use crate::plan::{Graph, T};
 use crate::synthesis::{Cab, Loader, ResAu, Tam};
 
-/// Feature width of the trunk (`zenjpegai::model::analysis::C`).
+/// Feature width of the trunk (`jpegai::model::analysis::C`).
 const C: usize = 128;
 
 /// `padding_layer` rows/cols for a picture of `len` samples at `divider`.
@@ -99,7 +99,7 @@ struct Primary {
 
 impl Primary {
     fn load(l: &Loader<'_>, op: OperatingPoint) -> Result<Self> {
-        let chs = zenjpegai::header::LATENT_CHANNELS[0];
+        let chs = jpegai::header::LATENT_CHANNELS[0];
         Ok(Self {
             trunk: Trunk::load(l, op, 1, true)?,
             conv4: conv_s2(l, "conv4", C, chs)?,
@@ -123,7 +123,7 @@ struct Secondary {
 
 impl Secondary {
     fn load(l: &Loader<'_>, op: OperatingPoint) -> Result<Self> {
-        let chs = zenjpegai::header::LATENT_CHANNELS[1];
+        let chs = jpegai::header::LATENT_CHANNELS[1];
         Ok(Self {
             trunk: Trunk::load(l, op, 12, false)?,
             conv5: l.conv1x1("conv5", C, chs, false)?,
@@ -157,7 +157,7 @@ impl GpuAnalysis {
             let rel = analysis_path(model_id, 0, op)?;
             let file = source
                 .read(&rel)
-                .map_err(|e| GpuError::Codec(zenjpegai::Error::Model(e.to_string())))?;
+                .map_err(|e| GpuError::Codec(jpegai::Error::Model(e.to_string())))?;
             let ck = Checkpoint::parse(&file)?;
             let net = Primary::load(&Loader { ctx: &ctx, ck: &ck }, op)?;
             source.accessed(&rel, &ck.touched_names());
@@ -167,7 +167,7 @@ impl GpuAnalysis {
             let rel = analysis_path(model_id, 1, op)?;
             let file = source
                 .read(&rel)
-                .map_err(|e| GpuError::Codec(zenjpegai::Error::Model(e.to_string())))?;
+                .map_err(|e| GpuError::Codec(jpegai::Error::Model(e.to_string())))?;
             let ck = Checkpoint::parse(&file)?;
             let net = Secondary::load(&Loader { ctx: &ctx, ck: &ck }, op)?;
             source.accessed(&rel, &ck.touched_names());

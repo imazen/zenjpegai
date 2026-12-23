@@ -1,7 +1,7 @@
 //! Admission control over the heap bytes concurrent decodes and encodes may hold.
 //!
-//! [`Limits::max_memory_bytes`] bounds *one* job by [`estimate_memory`]; [`MemoryBudget`]
-//! bounds the *sum* over every job that shares it. A [`Decoder`] or [`Encoder`] built with a
+//! [`crate::Limits::max_memory_bytes`] bounds *one* job by [`crate::estimate_memory`]; [`MemoryBudget`]
+//! bounds the *sum* over every job that shares it. A [`crate::Decoder`] or [`crate::Encoder`] built with a
 //! budget acquires the job's estimate before any picture-sized allocation and holds the grant
 //! until the call returns — on success, error, or cancellation (an RAII [`BudgetGuard`]).
 //! When the estimate would not fit, the call waits for room (`BudgetPolicy::Wait`, the

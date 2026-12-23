@@ -8,17 +8,15 @@
 mod common;
 use common::pixels::{image_codes, pixel_codes, sample_codes};
 use common::{context_arc, load_dump_f32, max_abs, models_dir, vector_dir};
-use zenjpegai::Decoder;
-use zenjpegai::container::Codestream;
-use zenjpegai::decoder::output::{RgbPlanes, quantize, quantize_plane};
-use zenjpegai::decoder::reconstruct::{
-    Planes, post_process_latent, reconstruct_latent, synthesize,
-};
-use zenjpegai::decoder::{decode_entropy_stage, read_headers};
-use zenjpegai::mans::AnsTables;
-use zenjpegai::model::ModelDir;
-use zenjpegai::nn::fast::Engine;
-use zenjpegai::zenpixels::PlaneRole;
+use jpegai::Decoder;
+use jpegai::container::Codestream;
+use jpegai::decoder::output::{RgbPlanes, quantize, quantize_plane};
+use jpegai::decoder::reconstruct::{Planes, post_process_latent, reconstruct_latent, synthesize};
+use jpegai::decoder::{decode_entropy_stage, read_headers};
+use jpegai::mans::AnsTables;
+use jpegai::model::ModelDir;
+use jpegai::nn::fast::Engine;
+use jpegai::zenpixels::PlaneRole;
 use zenjpegai_gpu::{GpuDecoder, GpuError};
 
 /// Synthesised planes of this crate's CPU engine.
@@ -346,7 +344,7 @@ fn stop_cancels_gpu_decode() {
         assert!(
             matches!(
                 err,
-                GpuError::Codec(zenjpegai::Error::Cancelled(enough::StopReason::Cancelled))
+                GpuError::Codec(jpegai::Error::Cancelled(enough::StopReason::Cancelled))
             ),
             "after {after}: {err:?}"
         );

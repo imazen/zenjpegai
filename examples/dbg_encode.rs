@@ -7,9 +7,9 @@
 #[path = "../tests/common/mod.rs"]
 mod common;
 
-use zenjpegai::encoder::{EncodeParams, Encoder};
-use zenjpegai::header::OperatingPoint;
-use zenjpegai::tensor::Tensor;
+use jpegai::encoder::{EncodeParams, Encoder};
+use jpegai::header::OperatingPoint;
+use jpegai::tensor::Tensor;
 
 fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
@@ -40,8 +40,8 @@ fn main() {
         a[5].parse::<usize>().unwrap(),
     );
     let regions = a.get(6).and_then(|m| match m.as_str() {
-        "dep" => Some(zenjpegai::encoder::RegionMode::Dependent),
-        "ind" => Some(zenjpegai::encoder::RegionMode::Independent),
+        "dep" => Some(jpegai::encoder::RegionMode::Dependent),
+        "ind" => Some(jpegai::encoder::RegionMode::Independent),
         _ => None,
     });
     let enc = Encoder::new(common::ref_root().join("models"));
@@ -62,11 +62,11 @@ fn main() {
         )
         .unwrap();
     {
-        let cs = zenjpegai::container::Codestream::parse(&stream_out).unwrap();
-        let ours = zenjpegai::decoder::read_headers(&cs).unwrap().picture;
+        let cs = jpegai::container::Codestream::parse(&stream_out).unwrap();
+        let ours = jpegai::decoder::read_headers(&cs).unwrap().picture;
         let refs = std::fs::read(common::vector_dir(&vector).join("stream.bits")).unwrap();
-        let cs2 = zenjpegai::container::Codestream::parse(&refs).unwrap();
-        let theirs = zenjpegai::decoder::read_headers(&cs2).unwrap().picture;
+        let cs2 = jpegai::container::Codestream::parse(&refs).unwrap();
+        let theirs = jpegai::decoder::read_headers(&cs2).unwrap().picture;
         println!("header regions ours {:?}", ours.regions);
         println!("header regions ref  {:?}", theirs.regions);
         println!(
@@ -177,13 +177,13 @@ fn main() {
     }
     // Cross-check: the decoder's own region merge on the same z_hat.
     {
-        use zenjpegai::decoder::entropy::ComponentEntropy;
-        use zenjpegai::decoder::reconstruct::reconstruct_latent;
-        let models = zenjpegai::model::ModelDir::new(common::ref_root().join("models"));
-        let eng = zenjpegai::nn::fast::Engine::new();
+        use jpegai::decoder::entropy::ComponentEntropy;
+        use jpegai::decoder::reconstruct::reconstruct_latent;
+        let models = jpegai::model::ModelDir::new(common::ref_root().join("models"));
+        let eng = jpegai::nn::fast::Engine::new();
         let stream = std::fs::read(common::vector_dir(&vector).join("stream.bits")).unwrap();
-        let cs = zenjpegai::container::Codestream::parse(&stream).unwrap();
-        let hdr = zenjpegai::decoder::read_headers(&cs).unwrap().picture;
+        let cs = jpegai::container::Codestream::parse(&stream).unwrap();
+        let hdr = jpegai::decoder::read_headers(&cs).unwrap().picture;
         for (ccs, name) in ["y", "uv"].into_iter().enumerate() {
             let cm = models.load_common(model_id as usize, ccs, &eng).unwrap();
             let zr = &dump[&format!("{name}.z_hat")];
@@ -209,8 +209,8 @@ fn main() {
         }
     }
     // Is `psi` itself already divergent, or is the difference inside the context model?
-    let models = zenjpegai::model::ModelDir::new(common::ref_root().join("models"));
-    let eng = zenjpegai::nn::fast::Engine::new();
+    let models = jpegai::model::ModelDir::new(common::ref_root().join("models"));
+    let eng = jpegai::nn::fast::Engine::new();
     for (ccs, name) in ["y", "uv"].into_iter().enumerate() {
         let cm = models.load_common(model_id as usize, ccs, &eng).unwrap();
         let zr = &dump[&format!("{name}.z_hat")];

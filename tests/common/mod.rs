@@ -72,7 +72,7 @@ pub fn load_fixed_decoder_dump(
 /// are not part of the 4:2:0 syntax, but the forced stream carries them anyway).
 pub fn icci_header_from_dump(
     dump: &std::collections::HashMap<String, RefTensor>,
-) -> zenjpegai::header::IcciHeader {
+) -> jpegai::header::IcciHeader {
     let sel = &dump["eicci.selection"];
     let sig = &dump["eicci.signalled"];
     let short_list = dump["eicci.short_list"].bytes[0] != 0;
@@ -85,14 +85,14 @@ pub fn icci_header_from_dump(
         .0
         .iter()
         .zip(sig.i32().as_chunks::<2>().0)
-        .map(|(s, g)| zenjpegai::header::IcciTile {
+        .map(|(s, g)| jpegai::header::IcciTile {
             use_yuv: [s[0] != 0, s[1] != 0, s[2] != 0],
             short_list,
             index_y: g[0] as u8,
             index_uv: g[1] as u8,
         })
         .collect();
-    zenjpegai::header::IcciHeader {
+    jpegai::header::IcciHeader {
         tiling: None,
         tiles,
     }
@@ -176,45 +176,44 @@ impl RefTensor {
 /// f16-weight tests can run the same pipeline from a packed bundle (`ZJB2`) as from `.pth`
 /// files. Fields are exactly what `decode_ref`'s `Decoded` carries.
 pub struct StagedDecode {
-    pub psi: [zenjpegai::tensor::Tensor<f32>; 2],
-    pub y_hat: [zenjpegai::tensor::Tensor<f32>; 2],
-    pub planes: zenjpegai::decoder::reconstruct::Planes,
+    pub psi: [jpegai::tensor::Tensor<f32>; 2],
+    pub y_hat: [jpegai::tensor::Tensor<f32>; 2],
+    pub planes: jpegai::decoder::reconstruct::Planes,
     /// `planes` after the post-filters the stream enables.
-    pub filtered: zenjpegai::decoder::reconstruct::Planes,
+    pub filtered: jpegai::decoder::reconstruct::Planes,
 }
 
 /// Parse + read headers + staged decode.
 pub fn decode_staged(
-    src: &dyn zenjpegai::model::ModelSource,
+    src: &dyn jpegai::model::ModelSource,
     stream: &[u8],
-    eng: &zenjpegai::nn::fast::Engine,
-) -> (zenjpegai::header::PictureHeader, StagedDecode) {
-    let cs = zenjpegai::container::Codestream::parse(stream).unwrap();
-    let headers = zenjpegai::decoder::read_headers(&cs).unwrap();
+    eng: &jpegai::nn::fast::Engine,
+) -> (jpegai::header::PictureHeader, StagedDecode) {
+    let cs = jpegai::container::Codestream::parse(stream).unwrap();
+    let headers = jpegai::decoder::read_headers(&cs).unwrap();
     decode_staged_with(src, &cs, eng, &headers)
 }
 
 /// The staged decode with caller-supplied headers (the forced-4:2:0 eICCI vector's tool
 /// header is not readable by a conformant parser; its test rebuilds it from the dump).
 pub fn decode_staged_with(
-    src: &dyn zenjpegai::model::ModelSource,
-    cs: &zenjpegai::container::Codestream<'_>,
-    eng: &zenjpegai::nn::fast::Engine,
-    headers: &zenjpegai::decoder::Headers,
-) -> (zenjpegai::header::PictureHeader, StagedDecode) {
-    use zenjpegai::decoder::reconstruct::{post_process_latent, reconstruct_latent, synthesize};
-    use zenjpegai::decoder::{decode_entropy_stage, output::to_source_format};
+    src: &dyn jpegai::model::ModelSource,
+    cs: &jpegai::container::Codestream<'_>,
+    eng: &jpegai::nn::fast::Engine,
+    headers: &jpegai::decoder::Headers,
+) -> (jpegai::header::PictureHeader, StagedDecode) {
+    use jpegai::decoder::reconstruct::{post_process_latent, reconstruct_latent, synthesize};
+    use jpegai::decoder::{decode_entropy_stage, output::to_source_format};
     let hdr = headers.picture.clone();
     let id = hdr.model_id as usize;
     let op = hdr.synthesis_transforms[0];
     let (ym, uvm) = (
-        zenjpegai::model::load_common(src, id, 0, eng).unwrap(),
-        zenjpegai::model::load_common(src, id, 1, eng).unwrap(),
+        jpegai::model::load_common(src, id, 0, eng).unwrap(),
+        jpegai::model::load_common(src, id, 1, eng).unwrap(),
     );
-    let syn_y = zenjpegai::model::load_synthesis_primary(src, id, op, eng).unwrap();
-    let syn_uv = zenjpegai::model::load_synthesis_secondary(src, id, op, eng).unwrap();
-    let ent =
-        decode_entropy_stage(&zenjpegai::mans::AnsTables::new(), cs, &hdr, [&ym, &uvm]).unwrap();
+    let syn_y = jpegai::model::load_synthesis_primary(src, id, op, eng).unwrap();
+    let syn_uv = jpegai::model::load_synthesis_secondary(src, id, op, eng).unwrap();
+    let ent = decode_entropy_stage(&jpegai::mans::AnsTables::new(), cs, &hdr, [&ym, &uvm]).unwrap();
     let mut ly = reconstruct_latent(eng, &hdr, 0, &ym, &ent[0]).unwrap();
     let mut luv = reconstruct_latent(eng, &hdr, 1, &uvm, &ent[1]).unwrap();
     post_process_latent(&hdr, &headers.tools, 0, &ent[0], &mut ly).unwrap();
@@ -222,7 +221,7 @@ pub fn decode_staged_with(
     let planes = synthesize(eng, &hdr, &syn_y, &syn_uv, [&ly.y_hat, &luv.y_hat]).unwrap();
     // `model.decompress` hands the planes over in the source's chroma format.
     let planes = to_source_format(&hdr, planes).unwrap();
-    let ctx = zenjpegai::filters::FilterContext {
+    let ctx = jpegai::filters::FilterContext {
         eng,
         hdr: &hdr,
         tools: &headers.tools,
@@ -232,7 +231,7 @@ pub fn decode_staged_with(
         icci_nets: &Default::default(),
         stop: &enough::Unstoppable,
     };
-    let filtered = zenjpegai::filters::apply(&ctx, planes.clone()).unwrap();
+    let filtered = jpegai::filters::apply(&ctx, planes.clone()).unwrap();
     let psi = [ly.psi, luv.psi];
     (
         hdr,
@@ -287,10 +286,10 @@ pub mod pixels;
 
 /// These reference encoder fixtures supply code values with the default untagged RDI.
 #[cfg(feature = "cli")]
-pub fn reference_rgb8(png: &[u8]) -> zenjpegai::zenpixels::PixelBuf {
-    use zenjpegai::zenpixels::{AlphaMode, ColorSpace, SampleLayout};
+pub fn reference_rgb8(png: &[u8]) -> jpegai::zenpixels::PixelBuf {
+    use jpegai::zenpixels::{AlphaMode, ColorSpace, SampleLayout};
 
-    let pixels = zenjpegai::encoder::read_png(png).unwrap();
+    let pixels = jpegai::encoder::read_png(png).unwrap();
     assert_eq!(pixels.format().layout(), SampleLayout::RGB8);
     pixels
         .relabel_color(ColorSpace::untagged(3, AlphaMode::None))

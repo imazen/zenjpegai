@@ -1,6 +1,6 @@
 //! Layer parameters packed into the layout the kernels walk (see [`crate::kernels`]).
 
-use zenjpegai::nn::{Conv2d, ConvTranspose2d};
+use jpegai::nn::{Conv2d, ConvTranspose2d};
 
 use crate::context::GpuContext;
 use crate::error::{GpuError, Result};
@@ -134,7 +134,7 @@ impl GpuConv {
         let weight = if w16 {
             let bits: Vec<u16> = w
                 .iter()
-                .map(|&v| zenjpegai::weights::f16::f32_to_f16(v))
+                .map(|&v| jpegai::weights::f16::f32_to_f16(v))
                 .collect();
             storage16(ctx, "conv weight", &bits)
         } else {
@@ -194,7 +194,7 @@ impl GpuConvTranspose {
         let weight = if w16 {
             let bits: Vec<u16> = w
                 .iter()
-                .map(|&v| zenjpegai::weights::f16::f32_to_f16(v))
+                .map(|&v| jpegai::weights::f16::f32_to_f16(v))
                 .collect();
             storage16(ctx, "convt weight", &bits)
         } else {
@@ -246,7 +246,7 @@ impl GpuDepthwise {
         let weight = if w16 {
             let bits: Vec<u16> = w
                 .iter()
-                .map(|&v| zenjpegai::weights::f16::f32_to_f16(v))
+                .map(|&v| jpegai::weights::f16::f32_to_f16(v))
                 .collect();
             storage16(ctx, "depthwise weight", &bits)
         } else {

@@ -8,13 +8,11 @@
 
 mod common;
 use common::{load_encoder_dump, ref_root, vector_dir, vectors_root};
-use zenjpegai::header::OperatingPoint;
-use zenjpegai::model::{
-    ModelDir, load_analysis_primary, load_analysis_secondary, load_hyper_encoder,
-};
-use zenjpegai::nn::fast::{BTensor, Engine, Tier};
-use zenjpegai::tensor::Tensor;
-use zenjpegai::tools::qualmap::QualityMap;
+use jpegai::header::OperatingPoint;
+use jpegai::model::{ModelDir, load_analysis_primary, load_analysis_secondary, load_hyper_encoder};
+use jpegai::nn::fast::{BTensor, Engine, Tier};
+use jpegai::tensor::Tensor;
+use jpegai::tools::qualmap::QualityMap;
 
 fn max_abs_diff(want: &[f32], got: &[f32]) -> f32 {
     assert_eq!(want.len(), got.len());
@@ -146,10 +144,10 @@ fn analysis_tiers_agree_bit_for_bit() {
 // Gate 2 / 3: the whole encoder against the reference encoder's own decisions, then the stream
 // through both decoders.
 
+use jpegai::decoder::reconstruct::Planes;
+use jpegai::encoder::filters::icci::EicciConfig;
+use jpegai::encoder::{EncodeParams, Encoder, RegionMode, preprocess, read_png, read_yuv};
 use std::path::Path;
-use zenjpegai::decoder::reconstruct::Planes;
-use zenjpegai::encoder::filters::icci::EicciConfig;
-use zenjpegai::encoder::{EncodeParams, Encoder, RegionMode, preprocess, read_png, read_yuv};
 
 /// (`vector`, source image, `model_id`, operating point, `beta_displacement_log`, tools) of
 /// every fixed-model encode `make_reference_streams.sh encoder` produces.
@@ -545,7 +543,7 @@ impl Vector {
     }
 }
 
-fn decode_rgb(decoder: &zenjpegai::Decoder, stream: &[u8]) -> zenpixels::PixelBuf {
+fn decode_rgb(decoder: &jpegai::Decoder, stream: &[u8]) -> zenpixels::PixelBuf {
     decoder
         .decode_image(stream)
         .unwrap()
@@ -622,7 +620,7 @@ fn colour_preprocessing_matches_reference() {
 /// crate orders differently from oneDNN (`psi` differs by up to 9e-7, `y_hat` by 8e-5 —
 /// `PORTING.md`). A symbol whose unrounded value sits within that of a `.5` boundary lands on
 /// the other side. Measured worst case over the seven vectors: see `PORTING.md`.
-fn compare_decisions(vector: &str, traces: &[zenjpegai::encoder::ComponentTrace; 2]) -> [usize; 2] {
+fn compare_decisions(vector: &str, traces: &[jpegai::encoder::ComponentTrace; 2]) -> [usize; 2] {
     let dump = load_encoder_dump(&vector_dir(vector).join("enc2"));
     let mut moved = [0usize; 2];
     for (ccs, name) in ["y", "uv"].into_iter().enumerate() {
@@ -759,7 +757,7 @@ fn encoder_end_to_end_matches_reference() {
             );
         }
         // Our stream must decode, and land on the reference stream's picture.
-        let dec = zenjpegai::Decoder::new(ref_root().join("models"));
+        let dec = jpegai::Decoder::new(ref_root().join("models"));
         let ours = decode_rgb(&dec, &stream);
         let theirs = decode_rgb(&dec, &reference);
         assert_eq!(ours.size(), theirs.size());
@@ -811,7 +809,7 @@ fn hop_post_filters_encode_end_to_end() {
         }),
     ];
     let picture = source(IMG30);
-    let dec = zenjpegai::Decoder::new(ref_root().join("models"));
+    let dec = jpegai::Decoder::new(ref_root().join("models"));
     for &(vector, tools) in cases {
         let params = tools(EncodeParams {
             model_id: 2,
@@ -945,7 +943,7 @@ fn reference_decoder_accepts_our_streams() {
             ref_decode(&bits, &png, vector);
         }
         let theirs = read_png(&std::fs::read(&png).unwrap()).unwrap();
-        let ours = decode_rgb(&zenjpegai::Decoder::new(ref_root().join("models")), &stream);
+        let ours = decode_rgb(&jpegai::Decoder::new(ref_root().join("models")), &stream);
         let worst = common::pixels::pixel_codes(&ours)
             .iter()
             .zip(&common::pixels::pixel_codes(&theirs))
@@ -973,7 +971,7 @@ fn reference_decoder_accepts_our_streams() {
 /// is integer-exact, so it is the map the reference encoder's `analyze` saw).
 #[test]
 fn lef_channel_matches_reference() {
-    use zenjpegai::encoder::filters::lef::reference_channel;
+    use jpegai::encoder::filters::lef::reference_channel;
 
     let dir = vector_dir("enc_img30_bop_m1_b0_lef");
     let dump = load_encoder_dump(&dir.join("enc2"));
@@ -998,10 +996,9 @@ fn lef_channel_matches_reference() {
     ] {
         let dir = vector_dir(name);
         let stream = std::fs::read(dir.join("stream.bits")).unwrap();
-        let headers = zenjpegai::decoder::read_headers(
-            &zenjpegai::container::Codestream::parse(&stream).unwrap(),
-        )
-        .unwrap();
+        let headers =
+            jpegai::decoder::read_headers(&jpegai::container::Codestream::parse(&stream).unwrap())
+                .unwrap();
         let want = headers
             .tools
             .lef_channel
@@ -1025,7 +1022,7 @@ fn rate_matching_hits_the_target() {
     let picture = source(image);
     let pixels = f64::from(picture.width()) * f64::from(picture.height());
     let enc = Encoder::new(ref_root().join("models"));
-    let dec = zenjpegai::Decoder::new(ref_root().join("models"));
+    let dec = jpegai::Decoder::new(ref_root().join("models"));
     // (target bpp, the reference stream encoded at that target with its own rate matcher).
     let cases = [
         (0.12, "img30_base_off_bpp012"),
@@ -1093,7 +1090,7 @@ fn rate_matching_hits_the_target() {
 #[test]
 fn likelihood_estimate_picks_the_references_displacements() {
     let enc = Encoder::new(ref_root().join("models"));
-    let dec = zenjpegai::Decoder::new(ref_root().join("models"));
+    let dec = jpegai::Decoder::new(ref_root().join("models"));
     // (source image, target bpp, reference stream vector)
     let img30 = "00030_TE_560x888_8bit_sRGB.png";
     let img01 = "00001_TE_2096x1400_8bit_sRGB.png";
@@ -1120,7 +1117,7 @@ fn likelihood_estimate_picks_the_references_displacements() {
                 target,
                 EncodeParams {
                     op: OperatingPoint::Bop,
-                    rate_estimate: zenjpegai::encoder::RateEstimate::Likelihood,
+                    rate_estimate: jpegai::encoder::RateEstimate::Likelihood,
                     ..Default::default()
                 },
             )
@@ -1294,7 +1291,7 @@ fn formats_source(file: &str) -> zenpixels::ImageBuf {
 #[test]
 fn formats_streams_match_reference() {
     let enc = Encoder::new(ref_root().join("models"));
-    let dec = zenjpegai::Decoder::new("");
+    let dec = jpegai::Decoder::new("");
     for &FormatVector {
         name: vector,
         file,
@@ -1381,7 +1378,7 @@ fn formats_streams_match_reference() {
 fn reference_decoder_accepts_formats_streams() {
     use zenpixels::ImageSignalView;
     let enc = Encoder::new(ref_root().join("models"));
-    let dec = zenjpegai::Decoder::new(ref_root().join("models"));
+    let dec = jpegai::Decoder::new(ref_root().join("models"));
     let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/refdec");
     std::fs::create_dir_all(&scratch).unwrap();
     for &FormatVector {
@@ -1495,7 +1492,7 @@ fn reference_decoder_accepts_formats_streams() {
 /// this port's f64 ones (measured in `PORTING.md`).
 #[test]
 fn msssim_matches_pytorch_msssim() {
-    use zenjpegai::encoder::msssim::ms_ssim;
+    use jpegai::encoder::msssim::ms_ssim;
     let dump = common::load_dump(&vectors_root().join("msssim_oracle"));
     let eng = Engine::new();
     let (mut worst, mut n) = (0.0f32, 0);
@@ -1524,13 +1521,13 @@ fn msssim_matches_pytorch_msssim() {
 /// tools_on vectors) must signal the stream's per-tile model indices. Mismatches are counted
 /// and printed per channel for the PORTING.md tie/near-tie forensics.
 fn check_eicci_selection(name: &str, image: &str, cfg: EicciConfig) -> (usize, usize) {
-    use zenjpegai::decoder::read_headers;
-    use zenjpegai::encoder::filters::icci;
-    use zenjpegai::model::icci::NetCache;
+    use jpegai::decoder::read_headers;
+    use jpegai::encoder::filters::icci;
+    use jpegai::model::icci::NetCache;
 
     let dir = vector_dir(name);
     let stream = std::fs::read(dir.join("stream.bits")).unwrap();
-    let cs = zenjpegai::container::Codestream::parse(&stream).unwrap();
+    let cs = jpegai::container::Codestream::parse(&stream).unwrap();
     let headers = read_headers(&cs).unwrap();
     let want = headers.tools.icci.as_ref().expect("stream without eICCI");
     let dump = common::load_dump(&dir.join("filters_lef_icci"));
@@ -1614,10 +1611,9 @@ fn eicci_selection_matches_reference() {
             continue; // already in the list above
         }
         let stream = std::fs::read(vector_dir(name).join("stream.bits")).unwrap();
-        let headers = zenjpegai::decoder::read_headers(
-            &zenjpegai::container::Codestream::parse(&stream).unwrap(),
-        )
-        .unwrap();
+        let headers =
+            jpegai::decoder::read_headers(&jpegai::container::Codestream::parse(&stream).unwrap())
+                .unwrap();
         if headers.tools.icci.is_none() {
             println!("{name}: reference signalled no eICCI — nothing to compare");
             continue;
@@ -1638,7 +1634,7 @@ fn eicci_selection_matches_reference() {
 #[test]
 #[ignore = "runs the reference decoder (Python); enable with --ignored"]
 fn reference_decoder_accepts_eicci_stream() {
-    let dec = zenjpegai::Decoder::new(ref_root().join("models"));
+    let dec = jpegai::Decoder::new(ref_root().join("models"));
     let reference =
         std::fs::read(vector_dir("img30_base_eicci_bpp050").join("stream.bits")).unwrap();
     let want = dec.read_headers(&reference).unwrap();
@@ -1681,9 +1677,9 @@ fn lef_on(p: EncodeParams) -> EncodeParams {
 /// stream's, and the stream must still decode.
 #[test]
 fn eicci_encode_end_to_end() {
-    use zenjpegai::decoder::read_headers;
+    use jpegai::decoder::read_headers;
     let enc = Encoder::new(ref_root().join("models"));
-    let dec = zenjpegai::Decoder::new(ref_root().join("models"));
+    let dec = jpegai::Decoder::new(ref_root().join("models"));
     for (name, image, cfg, tools) in [
         (
             "img30_base_eicci_bpp050",
@@ -1716,7 +1712,7 @@ fn eicci_encode_end_to_end() {
                 }),
             )
             .unwrap();
-        let got = read_headers(&zenjpegai::container::Codestream::parse(&stream).unwrap())
+        let got = read_headers(&jpegai::container::Codestream::parse(&stream).unwrap())
             .unwrap()
             .tools
             .icci
@@ -1745,7 +1741,7 @@ fn eicci_encode_end_to_end() {
 #[test]
 fn eicci_long_list_encodes() {
     let enc = Encoder::new(ref_root().join("models"));
-    let dec = zenjpegai::Decoder::new(ref_root().join("models"));
+    let dec = jpegai::Decoder::new(ref_root().join("models"));
     let want = dec
         .read_headers(
             &std::fs::read(vector_dir("img30_base_eicci_bpp050").join("stream.bits")).unwrap(),
@@ -1785,7 +1781,7 @@ fn eicci_long_list_encodes() {
 #[test]
 fn eicci_tiers_agree_bit_for_bit() {
     let src = source(IMG30);
-    let want = zenjpegai::Decoder::new(ref_root().join("models"))
+    let want = jpegai::Decoder::new(ref_root().join("models"))
         .read_headers(
             &std::fs::read(vector_dir("img30_base_eicci_bpp050").join("stream.bits")).unwrap(),
         )
@@ -1913,9 +1909,9 @@ struct NlStats {
 
 /// `decide` replayed on one vector's dumps; returns the parity tallies.
 fn check_efe_nl(name: &str) -> NlStats {
-    use zenjpegai::decoder::read_headers;
-    use zenjpegai::encoder::SourceMeta;
-    use zenjpegai::encoder::filters::efe_nonlinear::{EfeNonlinearInput, decide};
+    use jpegai::decoder::read_headers;
+    use jpegai::encoder::SourceMeta;
+    use jpegai::encoder::filters::efe_nonlinear::{EfeNonlinearInput, decide};
 
     let dir = vector_dir(name);
     // Hard failure when the oracle dumps are absent: the caller opted in with
@@ -1923,7 +1919,7 @@ fn check_efe_nl(name: &str) -> NlStats {
     let dump = common::load_dump(&dir.join("efe_nonlinear"));
     let meta = nl_meta(&dump);
     let stream = std::fs::read(dir.join("stream.bits")).unwrap();
-    let headers = read_headers(&zenjpegai::container::Codestream::parse(&stream).unwrap()).unwrap();
+    let headers = read_headers(&jpegai::container::Codestream::parse(&stream).unwrap()).unwrap();
     let pic = &headers.picture;
     assert_eq!(meta.model_id, pic.model_id as usize, "{name}: model_id");
     assert_eq!(meta.s_ver, pic.s_ver, "{name}: s_ver");
@@ -2144,7 +2140,7 @@ fn efe_nonlinear_decisions_match_reference() {
 #[test]
 #[ignore = "runs the reference decoder (Python); enable with --ignored"]
 fn reference_decoder_accepts_efe_nonlinear_stream() {
-    use zenjpegai::decoder::read_headers;
+    use jpegai::decoder::read_headers;
     let params = EncodeParams {
         model_id: 1,
         op: OperatingPoint::Bop,
@@ -2157,7 +2153,7 @@ fn reference_decoder_accepts_efe_nonlinear_stream() {
         .encode_image(common::pixels::rgb_input(&source(IMG30)), params)
         .unwrap();
     // The stream must carry the tool header.
-    let headers = read_headers(&zenjpegai::container::Codestream::parse(&stream).unwrap()).unwrap();
+    let headers = read_headers(&jpegai::container::Codestream::parse(&stream).unwrap()).unwrap();
     assert!(headers.tools.efe_linear.is_some(), "no EFE linear header");
     assert!(
         headers.tools.efe_nonlinear.is_some(),
@@ -2170,7 +2166,7 @@ fn reference_decoder_accepts_efe_nonlinear_stream() {
     std::fs::write(&bits, &stream).unwrap();
     ref_decode(&bits, &png, "enc_img30_efenl");
     let theirs = read_png(&std::fs::read(&png).unwrap()).unwrap();
-    let ours = decode_rgb(&zenjpegai::Decoder::new(ref_root().join("models")), &stream);
+    let ours = decode_rgb(&jpegai::Decoder::new(ref_root().join("models")), &stream);
     let worst = common::pixels::pixel_codes(&ours)
         .iter()
         .zip(&common::pixels::pixel_codes(&theirs))
@@ -2225,14 +2221,14 @@ fn psnr_vs_source(decoded: &zenpixels::PixelBuf, source: &zenpixels::PixelBuf) -
 /// the documented rounding-boundary mechanism and must move by exactly one level (the
 /// ANS stream then propagates the difference, so byte diffs are not meaningful).
 fn moved_residual_symbols(
-    got: &zenjpegai::container::Codestream,
-    hdr_got: &zenjpegai::header::PictureHeader,
-    want: &zenjpegai::container::Codestream,
-    hdr_want: &zenjpegai::header::PictureHeader,
+    got: &jpegai::container::Codestream,
+    hdr_got: &jpegai::header::PictureHeader,
+    want: &jpegai::container::Codestream,
+    hdr_want: &jpegai::header::PictureHeader,
 ) -> (usize, usize, i32) {
-    use zenjpegai::decoder::decode_entropy_stage;
-    use zenjpegai::mans::AnsTables;
-    use zenjpegai::model::ModelDir;
+    use jpegai::decoder::decode_entropy_stage;
+    use jpegai::mans::AnsTables;
+    use jpegai::model::ModelDir;
     let models = ModelDir::new(ref_root().join("models"));
     let eng = Engine::new();
     let tables = AnsTables::new();
@@ -2288,11 +2284,11 @@ fn moved_residual_symbols(
 /// caller). Returns `(our stream, our pick)`.
 fn tools_on_encode(
     enc: &Encoder,
-    dec: &zenjpegai::Decoder,
+    dec: &jpegai::Decoder,
     name: &str,
     image: &str,
     target: f64,
-) -> (Vec<u8>, zenjpegai::encoder::RateMatch) {
+) -> (Vec<u8>, jpegai::encoder::RateMatch) {
     let dir = vector_dir(name);
     let reference = std::fs::read(dir.join("stream.bits")).unwrap();
     let want = dec.read_headers(&reference).unwrap();
@@ -2302,7 +2298,7 @@ fn tools_on_encode(
             common::pixels::rgb_input(&picture),
             target,
             EncodeParams {
-                rate_estimate: zenjpegai::encoder::RateEstimate::Likelihood,
+                rate_estimate: jpegai::encoder::RateEstimate::Likelihood,
                 ..EncodeParams::tools_on()
             },
         )
@@ -2381,7 +2377,7 @@ fn check_tools_on_signature(
 #[test]
 fn tools_on_ctc_matches_reference() {
     let enc = Encoder::new(ref_root().join("models"));
-    let dec = zenjpegai::Decoder::new(ref_root().join("models"));
+    let dec = jpegai::Decoder::new(ref_root().join("models"));
     let mut picks = 0usize;
     for &(name, image, target) in VECTORS_TOOLS_ON {
         let dir = vector_dir(name);
@@ -2438,7 +2434,7 @@ fn tools_on_ctc_matches_reference() {
         // only sanctioned divergence under tools_on is the post-filter *decisions* the
         // TON carries (the documented MKL `lstsq` deviation of E1/E2 can pick a different,
         // usually better, filter).
-        use zenjpegai::container::{Codestream, Marker};
+        use jpegai::container::{Codestream, Marker};
         let cs_got = Codestream::parse(&stream).unwrap();
         let cs_want = Codestream::parse(&reference).unwrap();
         assert_eq!(
@@ -2453,7 +2449,7 @@ fn tools_on_ctc_matches_reference() {
         // must hold: every other field, and the flagged-channel *count*.
         let (mut pg, mut pw) = (got.picture.clone(), want.picture.clone());
         for c in 0..pg.components.len() {
-            fn flags(p: &zenjpegai::header::PictureHeader, c: usize) -> Option<usize> {
+            fn flags(p: &jpegai::header::PictureHeader, c: usize) -> Option<usize> {
                 p.components[c]
                     .grfs_channel_flags
                     .as_ref()
@@ -2567,9 +2563,9 @@ fn tools_on_ctc_matches_reference() {
 #[test]
 #[ignore = "runs the reference decoder (Python); enable with --ignored"]
 fn reference_decoder_tools_on_psnr() {
-    use zenjpegai::container::Codestream;
+    use jpegai::container::Codestream;
     let enc = Encoder::new(ref_root().join("models"));
-    let dec = zenjpegai::Decoder::new(ref_root().join("models"));
+    let dec = jpegai::Decoder::new(ref_root().join("models"));
     let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/refdec");
     std::fs::create_dir_all(&scratch).unwrap();
     for &(name, image, target) in VECTORS_TOOLS_ON {
@@ -2612,11 +2608,11 @@ fn reference_decoder_tools_on_psnr() {
         let want_hdr = dec.read_headers(&reference).unwrap();
         let sig = moved_residual_symbols(&cs_got, &got_hdr.picture, &cs_want, &want_hdr.picture);
         let ton_got = cs_got
-            .find(zenjpegai::container::Marker::Ton)
+            .find(jpegai::container::Marker::Ton)
             .map(|p| p.len())
             .unwrap_or(0);
         let ton_want = cs_want
-            .find(zenjpegai::container::Marker::Ton)
+            .find(jpegai::container::Marker::Ton)
             .map(|p| p.len())
             .unwrap_or(0);
         check_tools_on_signature(

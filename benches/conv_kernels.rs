@@ -2,10 +2,10 @@
 //! latent size of a ~2.9 MP picture (131 x 88). Throughput is in multiply-accumulates per second.
 //!
 //!     cargo bench --bench conv_kernels
+use jpegai::nn::fast::{BTensor, Engine, PackedConv, PackedConvTranspose, PackedIntConv, Tier};
+use jpegai::nn::{Conv2d, ConvTranspose2d};
+use jpegai::tensor::Tensor;
 use zenbench::prelude::*;
-use zenjpegai::nn::fast::{BTensor, Engine, PackedConv, PackedConvTranspose, PackedIntConv, Tier};
-use zenjpegai::nn::{Conv2d, ConvTranspose2d};
-use zenjpegai::tensor::Tensor;
 
 fn filled(n: usize, seed: u32) -> Vec<f32> {
     let mut s = seed | 1;

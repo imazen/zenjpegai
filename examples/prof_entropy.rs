@@ -1,13 +1,13 @@
 //! Scratch: where does the entropy stage spend its time? (perf is unavailable on this box.)
 use std::time::Instant;
 
-use zenjpegai::container::{Codestream, Marker, split_threads};
-use zenjpegai::decoder::entropy::decode_z;
-use zenjpegai::decoder::{decode_entropy_stage, read_headers};
-use zenjpegai::mans::AnsTables;
-use zenjpegai::model::ModelDir;
-use zenjpegai::model::common::SIGMA_IDX_MAX;
-use zenjpegai::nn::fast::Engine;
+use jpegai::container::{Codestream, Marker, split_threads};
+use jpegai::decoder::entropy::decode_z;
+use jpegai::decoder::{decode_entropy_stage, read_headers};
+use jpegai::mans::AnsTables;
+use jpegai::model::ModelDir;
+use jpegai::model::common::SIGMA_IDX_MAX;
+use jpegai::nn::fast::Engine;
 
 fn main() {
     let dir = std::path::PathBuf::from(std::env::args().nth(1).unwrap());
@@ -51,9 +51,8 @@ fn main() {
     println!("  luma hyper-scale dec: {:.2?}", t.elapsed() / reps);
     let t = Instant::now();
     for _ in 0..reps {
-        let zc =
-            zenjpegai::tensor::Tensor::from_vec(96, z.h, z.w, z.data[..96 * z.h * z.w].to_vec())
-                .unwrap();
+        let zc = jpegai::tensor::Tensor::from_vec(96, z.h, z.w, z.data[..96 * z.h * z.w].to_vec())
+            .unwrap();
         std::hint::black_box(
             uvm.hsd
                 .forward(&zc, lh as usize, lw as usize, SIGMA_IDX_MAX)

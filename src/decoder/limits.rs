@@ -33,7 +33,7 @@ pub struct Limits {
     pub max_input_bytes: Option<u64>,
     /// Most heap the decode may hold at once, by the estimate of [`estimate_memory`]. The
     /// decoder also shrinks the process-wide buffer pool
-    /// ([`crate::nn::fast::set_pool_limit`]) so that recycled buffers fit under this bound too.
+    /// (`set_pool_limit`) so that recycled buffers fit under this bound too.
     pub max_memory_bytes: Option<u64>,
 }
 
@@ -135,7 +135,7 @@ pub struct MemoryEstimate {
     /// latents, the feature maps of the largest synthesis tile, output planes and the result.
     pub live_bytes: u64,
     /// Upper bound of what the recycled-buffer pool may hold on top of that: its limit at the
-    /// time of the call ([`crate::nn::fast::pool_limit`], 1 GiB by default).
+    /// time of the call (`pool_limit`, 1 GiB by default).
     pub pool_bytes: u64,
 }
 

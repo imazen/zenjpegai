@@ -1,19 +1,19 @@
 //! The synthesis transforms (`y_hat` to reconstructed planes) on the GPU: SOP, BOP and HOP,
 //! luma and chroma, tile by tile.
 //!
-//! Layer structure, tensor names and crops mirror `zenjpegai::model::{synthesis, attention}`;
+//! Layer structure, tensor names and crops mirror `jpegai::model::{synthesis, attention}`;
 //! the weights come from the same checkpoints.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use zenjpegai::header::{OperatingPoint, PictureHeader, SynthesisTiling};
-use zenjpegai::model::{ModelSource, synthesis_path};
-use zenjpegai::nn::{Conv2d, ConvTranspose2d};
-use zenjpegai::tensor::Tensor;
-use zenjpegai::tools::regions::{Plane, RegionGrid, region_grid};
-use zenjpegai::tools::tiles::{SynthesisTile, synthesis_tiles};
-use zenjpegai::weights::Checkpoint;
+use jpegai::header::{OperatingPoint, PictureHeader, SynthesisTiling};
+use jpegai::model::{ModelSource, synthesis_path};
+use jpegai::nn::{Conv2d, ConvTranspose2d};
+use jpegai::tensor::Tensor;
+use jpegai::tools::regions::{Plane, RegionGrid, region_grid};
+use jpegai::tools::tiles::{SynthesisTile, synthesis_tiles};
+use jpegai::weights::Checkpoint;
 
 use crate::context::GpuContext;
 use crate::error::{GpuError, Result};
@@ -30,7 +30,7 @@ pub(crate) struct Loader<'a> {
 
 impl Loader<'_> {
     fn model_err(msg: String) -> GpuError {
-        GpuError::Codec(zenjpegai::Error::Model(msg))
+        GpuError::Codec(jpegai::Error::Model(msg))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -248,7 +248,7 @@ impl Cab {
         let m = self.mask3.forward(g, m)?;
         let m = g.conv_transpose(m, &self.upscale)?;
         if (m.h, m.w) != (trunk.h, trunk.w) {
-            return Err(GpuError::Codec(zenjpegai::Error::InvalidArgument(
+            return Err(GpuError::Codec(jpegai::Error::InvalidArgument(
                 "CAB: odd feature map size",
             )));
         }
@@ -718,7 +718,7 @@ impl Workspace {
     /// Drop every retained buffer (activation slots and the latent / picture / readback
     /// buffers); the next run rebuilds them. Bounded retention usually makes this unneeded —
     /// it is for callers that want the memory back without dropping the workspace, like
-    /// `zenjpegai::nn::fast::release_buffers` on the CPU side.
+    /// `jpegai::nn::fast::release_buffers` on the CPU side.
     pub fn release_buffers(&mut self) {
         if let Ok(mut p) = self.pool.lock() {
             p.release();
@@ -1125,7 +1125,7 @@ impl GpuSynthesis {
         model_id: usize,
         op: OperatingPoint,
     ) -> Result<Self> {
-        // Same steps as `zenjpegai::model::with_checkpoint` (`.pth` or packed `ZJM1`; the source
+        // Same steps as `jpegai::model::with_checkpoint` (`.pth` or packed `ZJM1`; the source
         // is told which tensors were read so `pack-models` keeps them).
         let luma = {
             let rel = synthesis_path(model_id, 0, op)?;
@@ -1217,7 +1217,7 @@ impl GpuSynthesis {
         let ctx = &self.ctx;
         let (lh, lw) = (y_hat[0].h, y_hat[0].w);
         if (y_hat[0].c, y_hat[1].c) != (160, 96) || (y_hat[1].h, y_hat[1].w) != (lh, lw) {
-            return Err(GpuError::Codec(zenjpegai::Error::InvalidArgument(
+            return Err(GpuError::Codec(jpegai::Error::InvalidArgument(
                 "luma / chroma latent size mismatch",
             )));
         }
@@ -1512,7 +1512,7 @@ impl GpuSynthesis {
     }
 
     /// [`run`](Self::run) with the tiling and region layout of a picture header, like
-    /// `zenjpegai::decoder::reconstruct::synthesize`.
+    /// `jpegai::decoder::reconstruct::synthesize`.
     pub fn run_for_header(
         &self,
         ws: &mut Workspace,
@@ -1532,7 +1532,7 @@ impl GpuSynthesis {
         tail: RunTail<'_>,
     ) -> Result<GpuPicture> {
         if hdr.components[0].synthesis_tiling != hdr.components[1].synthesis_tiling {
-            return Err(GpuError::Codec(zenjpegai::Error::Unsupported(
+            return Err(GpuError::Codec(jpegai::Error::Unsupported(
                 "different synthesis tiling for luma and chroma",
             )));
         }

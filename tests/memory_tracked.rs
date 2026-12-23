@@ -8,9 +8,9 @@
 
 use std::sync::Mutex;
 
-use zenjpegai::MemoryWatch;
-use zenjpegai::nn::fast::{BTensor, release_buffers, set_pool_limit};
-use zenjpegai::tensor::Tensor;
+use jpegai::MemoryWatch;
+use jpegai::nn::fast::{BTensor, release_buffers, set_pool_limit};
+use jpegai::tensor::Tensor;
 
 static SERIAL: Mutex<()> = Mutex::new(());
 

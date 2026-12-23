@@ -25,7 +25,7 @@ pub struct EncodeLimits {
     pub max_height: Option<u32>,
     /// Most heap the encode may hold at once, by the estimate of [`estimate_encode_memory`].
     /// The encoder also shrinks the process-wide buffer pool
-    /// ([`crate::nn::fast::set_pool_limit`]) so that recycled buffers fit under this bound too.
+    /// (`set_pool_limit`) so that recycled buffers fit under this bound too.
     pub max_memory_bytes: Option<u64>,
 }
 

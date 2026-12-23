@@ -38,7 +38,7 @@ pub enum RateEstimate {
     /// get, and the tight +/-1 % parameter default applies.
     #[default]
     Coded,
-    /// `ECLibLH` — the `-sum(log2(p))` likelihood estimate ([`super::lh`]) the reference's
+    /// `ECLibLH` — the `-sum(log2(p))` likelihood estimate (`lh`) the reference's
     /// bitrate matcher searches with, at the reference's effective tolerances
     /// (`cfg/BRM/regen_list.json`: -10 % / +5 %). The search then picks the same
     /// `(model, beta)` the reference does; the returned stream is still coded for real.

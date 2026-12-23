@@ -227,7 +227,7 @@ pub fn write_zjm(ck: &Checkpoint<'_>, names: &[String]) -> Result<Vec<u8>> {
 }
 
 /// `f16` variant of [`write_zjm`]: f32 tensors are stored as f16 ([`super::f16`], round to
-/// nearest even), halving their bytes; integer tensors and [`F16_KEEP_F32`] are copied
+/// nearest even), halving their bytes; integer tensors and `F16_KEEP_F32` are copied
 /// unchanged.
 pub fn write_zjm_f16(ck: &Checkpoint<'_>, names: &[String]) -> Result<Vec<u8>> {
     write_zjm_impl(ck, names, true)

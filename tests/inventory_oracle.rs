@@ -12,9 +12,9 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use jpegai::codec::JpegAiDecoderConfig;
 use zencodec::decode::{DecodeJob, DecoderConfig};
 use zencodec::inventory::{Disposition, PartTag};
-use zenjpegai::codec::JpegAiDecoderConfig;
 
 /// Streams the reference probe cannot read, and why (a substring of its stderr).
 const PROBE_FAILS: &[(&str, &str)] = &[

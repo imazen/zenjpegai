@@ -19,7 +19,7 @@ pub enum GpuError {
     /// The stream is valid but this path does not handle it (the CPU decoder may).
     Unsupported(&'static str),
     /// Error from the CPU stages (parsing, entropy decoding, model loading).
-    Codec(zenjpegai::Error),
+    Codec(jpegai::Error),
 }
 
 impl fmt::Display for GpuError {
@@ -40,8 +40,8 @@ impl fmt::Display for GpuError {
 
 impl core::error::Error for GpuError {}
 
-impl From<zenjpegai::Error> for GpuError {
-    fn from(e: zenjpegai::Error) -> Self {
+impl From<jpegai::Error> for GpuError {
+    fn from(e: jpegai::Error) -> Self {
         Self::Codec(e)
     }
 }

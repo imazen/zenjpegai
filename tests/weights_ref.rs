@@ -4,7 +4,7 @@
 
 mod common;
 use common::{fnv1a64, read_model};
-use zenjpegai::weights::{Checkpoint, DType};
+use jpegai::weights::{Checkpoint, DType};
 
 #[test]
 fn common_int_y_012() {

@@ -15,15 +15,15 @@
 use std::borrow::Cow;
 use std::sync::{Arc, OnceLock, RwLock};
 
-use wasm_bindgen::prelude::*;
-use zenjpegai::Decoder;
-use zenjpegai::header::OperatingPoint;
-use zenjpegai::model::{self, ModelSource};
-use zenjpegai::nn::fast::{Engine, Tier};
-use zenjpegai::weights::packed::PackedBundle;
-use zenjpegai::zenpixels::{
+use jpegai::Decoder;
+use jpegai::header::OperatingPoint;
+use jpegai::model::{self, ModelSource};
+use jpegai::nn::fast::{Engine, Tier};
+use jpegai::weights::packed::PackedBundle;
+use jpegai::zenpixels::{
     ColorSpace, ImageSignalView, ImageView, PixelFormat, PixelView, SampleLayout, SampleType,
 };
+use wasm_bindgen::prelude::*;
 
 #[cfg(feature = "gpu")]
 mod gpu;
@@ -37,11 +37,11 @@ pub use wasm_bindgen_rayon::init_thread_pool;
 struct Shared(Arc<RwLock<PackedBundle>>);
 
 impl ModelSource for Shared {
-    fn read(&self, rel: &str) -> Result<Cow<'_, [u8]>, zenjpegai::Error> {
+    fn read(&self, rel: &str) -> Result<Cow<'_, [u8]>, jpegai::Error> {
         let guard = self
             .0
             .read()
-            .map_err(|_| zenjpegai::Error::Model("model store poisoned".into()))?;
+            .map_err(|_| jpegai::Error::Model("model store poisoned".into()))?;
         Ok(Cow::Owned(guard.read(rel)?.into_owned()))
     }
 }
@@ -49,7 +49,7 @@ impl ModelSource for Shared {
 struct State {
     models: Shared,
     decoder: Decoder,
-    encoder: zenjpegai::Encoder,
+    encoder: jpegai::Encoder,
 }
 
 fn state() -> &'static State {
@@ -59,7 +59,7 @@ fn state() -> &'static State {
         let engine = Engine::with(Tier::detect(), cfg!(feature = "threads"));
         State {
             decoder: Decoder::with_source(Box::new(models.clone()), engine),
-            encoder: zenjpegai::Encoder::with_source(
+            encoder: jpegai::Encoder::with_source(
                 Box::new(models.clone()),
                 Engine::with(Tier::detect(), cfg!(feature = "threads")),
             ),
@@ -156,7 +156,7 @@ fn chroma_format(c_ver: u8, c_hor: u8) -> String {
     }
 }
 
-fn memory_obj(r: zenjpegai::MemoryReport) -> js_sys::Object {
+fn memory_obj(r: jpegai::MemoryReport) -> js_sys::Object {
     let out = js_sys::Object::new();
     set(&out, "trackedPeakBytes", r.tracked_peak_bytes as f64);
     set(&out, "trackedLiveBytes", r.tracked_live_bytes as f64);
@@ -164,7 +164,7 @@ fn memory_obj(r: zenjpegai::MemoryReport) -> js_sys::Object {
     out
 }
 
-/// Predicted heap of decoding `stream` (`zenjpegai::estimate_memory`):
+/// Predicted heap of decoding `stream` (`jpegai::estimate_memory`):
 /// `{ liveBytes, peakBytes }`. `liveBytes` is what admission control grants by; `peakBytes`
 /// adds the recycle pool's cap. Needs no weights.
 #[wasm_bindgen(js_name = estimateMemory)]
@@ -176,7 +176,7 @@ pub fn estimate_memory(stream: &[u8]) -> Result<js_sys::Object, JsError> {
     Ok(out)
 }
 
-/// This module's cumulative tracked-heap counters (`zenjpegai::MemoryReport`):
+/// This module's cumulative tracked-heap counters (`jpegai::MemoryReport`):
 /// `{ trackedPeakBytes, trackedLiveBytes, poolBytes }`.
 #[wasm_bindgen(js_name = memoryReport)]
 pub fn memory_report() -> js_sys::Object {
@@ -242,7 +242,7 @@ fn set_rgba(out: &js_sys::Object, rgba: &[u8]) {
 /// Per-stage wall times of one decode, ms (a flat snapshot of `DecodeStats`; `[2]` fields
 /// are per component — luma, chroma — and overlap each other on the thread pool, so their
 /// sum can exceed `chains`). On builds without the `wasm-clock` feature every field is 0.
-fn stats_obj(s: &zenjpegai::DecodeStats) -> js_sys::Object {
+fn stats_obj(s: &jpegai::DecodeStats) -> js_sys::Object {
     let ms = |d: core::time::Duration| d.as_secs_f64() * 1000.0;
     let pair = |a: &[core::time::Duration; 2]| {
         let arr = js_sys::Array::new();
@@ -322,7 +322,7 @@ pub fn decode(stream: &[u8]) -> Result<js_sys::Object, JsError> {
 #[cfg(feature = "gpu")]
 #[wasm_bindgen]
 pub async fn decode(stream: Vec<u8>) -> Result<js_sys::Object, JsError> {
-    let watch = zenjpegai::MemoryWatch::new();
+    let watch = jpegai::MemoryWatch::new();
     let out = gpu::decode_opts(&stream, None).await?;
     set(&out, "memory", memory_obj(watch.report()));
     Ok(out)
@@ -347,7 +347,7 @@ pub async fn decode_partial(
     max_y: u16,
     max_uv: u16,
 ) -> Result<js_sys::Object, JsError> {
-    let watch = zenjpegai::MemoryWatch::new();
+    let watch = jpegai::MemoryWatch::new();
     let out = gpu::decode_opts(&stream, Some(channel_cap(max_y, max_uv))).await?;
     set(&out, "memory", memory_obj(watch.report()));
     Ok(out)
@@ -379,7 +379,7 @@ pub fn encode(
     if stride.checked_mul(height as usize) != Some(rgb.len()) {
         return Err(JsError::new("rgb length must be width*height*3"));
     }
-    let params = zenjpegai::EncodeParams {
+    let params = jpegai::EncodeParams {
         model_id: model_id as u8,
         op: parse_op(op)?,
         beta_displacement_log: [beta, beta],
@@ -387,7 +387,7 @@ pub fn encode(
     };
     let format = PixelFormat::new_const(
         SampleLayout::RGB8,
-        ColorSpace::untagged(3, zenjpegai::zenpixels::AlphaMode::None),
+        ColorSpace::untagged(3, jpegai::zenpixels::AlphaMode::None),
     );
     let img = PixelView::new(rgb, width, height, stride, &format).map_err(js_err)?;
     state()
@@ -399,7 +399,7 @@ pub fn encode(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use zenjpegai::zenpixels::{AlphaMode, BitPacking};
+    use jpegai::zenpixels::{AlphaMode, BitPacking};
 
     const RGBA: [u8; 16] = [
         0, 127, 255, 255, 32, 64, 128, 255, 255, 0, 191, 255, 16, 17, 18, 255,

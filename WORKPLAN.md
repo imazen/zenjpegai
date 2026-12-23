@@ -9,6 +9,8 @@ construction, and say so in `PORTING.md`.
 
 ## Landed
 
+- [x] Use the `jpeg-ai` Cargo package and the `jpegai` Rust library throughout the workspace and fuzz targets.
+
 - [x] Native zenpixels image input and output with shared RGB adapter paths. Padded RGB10
   and odd-size 4:2:0 input tests check codestream bytes, precision and output samples.
 - [x] 10-bit BT.2020 PQ and HLG. RDI carries CICP, chroma siting, mastering display and

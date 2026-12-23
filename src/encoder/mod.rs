@@ -158,8 +158,8 @@ pub struct EncodeParams {
     /// the refined latent. Single-tile / whole-picture only (no overlap handling yet).
     pub rdlr: bool,
     /// Float-math precision of the heavy kernels (the TAM attention and the RDLR
-    /// synthesis backward). [`Precision::Exact`] (default) is `f64` accumulation —
-    /// tier- and reference-bit-identical; [`Precision::Approximate`] is `f32`
+    /// synthesis backward). `Precision::Exact` (default) is `f64` accumulation —
+    /// tier- and reference-bit-identical; `Precision::Approximate` is `f32`
     /// accumulation — faster, opt-in, and *not* reference-parity.
     pub precision: crate::nn::fast::Precision,
     /// Opt-in knobs for upstream's shipped-disabled research paths

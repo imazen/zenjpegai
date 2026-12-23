@@ -5,11 +5,11 @@
 
 mod common;
 use common::{Rng, context, context_arc, max_abs, max_mag, models_dir};
+use jpegai::header::OperatingPoint;
+use jpegai::model::{ModelDir, load_analysis_primary, load_analysis_secondary};
+use jpegai::nn::fast::Engine;
+use jpegai::tensor::Tensor;
 use std::sync::{Arc, Mutex};
-use zenjpegai::header::OperatingPoint;
-use zenjpegai::model::{ModelDir, load_analysis_primary, load_analysis_secondary};
-use zenjpegai::nn::fast::Engine;
-use zenjpegai::tensor::Tensor;
 use zenjpegai_gpu::GpuAnalysis;
 use zenjpegai_gpu::plan::{Graph, Pool, T};
 

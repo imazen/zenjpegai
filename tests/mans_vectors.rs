@@ -5,7 +5,7 @@
 //!   1. decoding the reference payload yields the original symbols, and
 //!   2. encoding the symbols yields the reference payload byte for byte (thread sizes included).
 
-use zenjpegai::mans::{AnsTables, MAX_Z};
+use jpegai::mans::{AnsTables, MAX_Z};
 
 struct Cursor<'a>(&'a [u8]);
 

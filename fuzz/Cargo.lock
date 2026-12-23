@@ -142,6 +142,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "jpeg-ai"
+version = "0.0.1"
+dependencies = [
+ "archmage",
+ "bytemuck",
+ "enough",
+ "libm",
+ "magetypes",
+ "rayon",
+ "whereat",
+ "zencodec",
+ "zenpixels",
+]
+
+[[package]]
 name = "libc"
 version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -285,28 +300,13 @@ dependencies = [
 ]
 
 [[package]]
-name = "zenjpegai"
-version = "0.0.1"
-dependencies = [
- "archmage",
- "bytemuck",
- "enough",
- "libm",
- "magetypes",
- "rayon",
- "whereat",
- "zencodec",
- "zenpixels",
-]
-
-[[package]]
 name = "zenjpegai-fuzz"
 version = "0.0.0"
 dependencies = [
  "enough",
+ "jpeg-ai",
  "libfuzzer-sys",
  "zencodec",
- "zenjpegai",
 ]
 
 [[package]]

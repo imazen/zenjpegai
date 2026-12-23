@@ -41,7 +41,7 @@ pub(crate) const RETAIN_SLACK: u64 = 64 << 20;
 
 /// Pooled activation buffers shared by all plans of one context user.
 ///
-/// Bounded like the CPU pool (`zenjpegai::nn::fast::release_buffers`): a run whose needs
+/// Bounded like the CPU pool (`jpegai::nn::fast::release_buffers`): a run whose needs
 /// are far below what the pool retains shrinks the slots it uses to their required size and
 /// drops the rest, so a small decode after a large picture does not keep the large
 /// picture's buffers alive (on an RTX 2080 one 4096 x 4096 picture parks ~0.5 GiB). The

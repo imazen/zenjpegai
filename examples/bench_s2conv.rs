@@ -1,6 +1,6 @@
-use zenjpegai::nn::Conv2d;
-use zenjpegai::nn::fast::{BTensor, Engine, PackedConv};
-use zenjpegai::tensor::Tensor;
+use jpegai::nn::Conv2d;
+use jpegai::nn::fast::{BTensor, Engine, PackedConv};
+use jpegai::tensor::Tensor;
 fn main() {
     let (in_ch, out_ch, h, w) = (128usize, 128usize, 512usize, 352usize);
     let conv = Conv2d::new(
@@ -16,7 +16,7 @@ fn main() {
     .unwrap();
     let x = Tensor::from_vec(in_ch, h, w, vec![0.5; in_ch * h * w]).unwrap();
     for threads in [false, true] {
-        let eng = Engine::with(zenjpegai::nn::fast::Tier::detect(), threads);
+        let eng = Engine::with(jpegai::nn::fast::Tier::detect(), threads);
         let v = eng.tier.block();
         let packed = PackedConv::new(&conv, v, [0; 4]).unwrap();
         let bx = BTensor::from_planar(&x, v).unwrap();

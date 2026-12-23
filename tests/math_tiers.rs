@@ -3,8 +3,8 @@
 //! (process-wide, hence its own test binary) and demands bit-identical results throughout.
 
 use archmage::testing::{CompileTimePolicy, for_each_token_permutation};
-use zenjpegai::nn::fast::{Engine, Tier, math};
-use zenjpegai::tensor::Tensor;
+use jpegai::nn::fast::{Engine, Tier, math};
+use jpegai::tensor::Tensor;
 
 fn data(n: usize, mut seed: u64) -> Vec<f32> {
     (0..n)

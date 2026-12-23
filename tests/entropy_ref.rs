@@ -12,13 +12,13 @@ mod common;
 use common::{
     RefTensor, load_dump, load_encoder_dump, load_fixed_decoder_dump, ref_root, vector_dir,
 };
+use jpegai::container::{Codestream, Marker};
+use jpegai::decoder::{decode_entropy_stage, read_headers};
+use jpegai::header::PictureHeader;
+use jpegai::mans::AnsTables;
+use jpegai::model::ModelDir;
+use jpegai::nn::fast::Engine;
 use std::collections::HashMap;
-use zenjpegai::container::{Codestream, Marker};
-use zenjpegai::decoder::{decode_entropy_stage, read_headers};
-use zenjpegai::header::PictureHeader;
-use zenjpegai::mans::AnsTables;
-use zenjpegai::model::ModelDir;
-use zenjpegai::nn::fast::Engine;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Oracle {

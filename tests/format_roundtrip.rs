@@ -10,8 +10,8 @@ mod common;
 
 use common::pixels::{image_codes, rgb_fixture, sample_codes};
 use common::ref_root;
-use zenjpegai::encoder::{EncodeParams, read_yuv};
-use zenjpegai::{Decoder, Encoder};
+use jpegai::encoder::{EncodeParams, read_yuv};
+use jpegai::{Decoder, Encoder};
 use zenpixels::{ImageBuf, PlaneRole};
 
 fn models() -> std::path::PathBuf {
@@ -157,9 +157,8 @@ fn native_padded_rgb10_encodes_the_same_codes() {
     assert_eq!(stream, expected);
 
     let decoder = Decoder::new(models());
-    let map =
-        zenjpegai::QualityMap::from_roi_rects(&[(1, 1, 2, 2)], h.div_ceil(16), w.div_ceil(16))
-            .unwrap();
+    let map = jpegai::QualityMap::from_roi_rects(&[(1, 1, 2, 2)], h.div_ceil(16), w.div_ceil(16))
+        .unwrap();
     let (quality_stream, context, _) = encoder
         .encode_image_report(image, params, Some(&map), &enough::Unstoppable)
         .unwrap();
@@ -273,9 +272,9 @@ fn native_padded_planar_preserves_roles_and_subsampling() {
 /// Preserve the reference wire capability through the explicit latent encoder.
 #[test]
 fn rgb16_encodes_but_decoders_reject() {
-    use zenjpegai::encoder::{LATENT_DOWNSCALE, SourceMeta};
-    use zenjpegai::header::{ColourTransform, LATENT_CHANNELS, RenderingInfo};
-    use zenjpegai::tensor::Tensor;
+    use jpegai::encoder::{LATENT_DOWNSCALE, SourceMeta};
+    use jpegai::header::{ColourTransform, LATENT_CHANNELS, RenderingInfo};
+    use jpegai::tensor::Tensor;
 
     let (width, height) = (96usize, 72usize);
     let params = EncodeParams::default();
@@ -314,7 +313,7 @@ fn rgb16_image_encode_rejects_before_opening_models() {
         .unwrap_err();
     assert_eq!(
         *err.error(),
-        zenjpegai::Error::Unsupported("JPEG AI image encoding supports 8- and 10-bit samples")
+        jpegai::Error::Unsupported("JPEG AI image encoding supports 8- and 10-bit samples")
     );
 }
 
@@ -415,8 +414,8 @@ fn diff_display_roundtrip() {
 #[test]
 fn regions_roundtrip() {
     for &mode in &[
-        zenjpegai::encoder::RegionMode::Dependent,
-        zenjpegai::encoder::RegionMode::Independent,
+        jpegai::encoder::RegionMode::Dependent,
+        jpegai::encoder::RegionMode::Independent,
     ] {
         let params = EncodeParams {
             regions: Some(mode),
@@ -445,11 +444,11 @@ fn rdlr_roundtrip() {
 fn experimental_roundtrip() {
     let params = EncodeParams {
         rdlr: true,
-        experimental: zenjpegai::encoder::Experimental {
+        experimental: jpegai::encoder::Experimental {
             num_ite_uv: 2,
             num_ite_z: 2,
             clipping: true,
-            ..zenjpegai::encoder::Experimental::default()
+            ..jpegai::encoder::Experimental::default()
         },
         ..EncodeParams::default()
     };
@@ -481,14 +480,14 @@ fn rate_matched_roundtrip() {
 fn quality_map_roundtrip() {
     let (w, h) = (96usize, 64usize);
     // Luma latent grid for a 4:4:4 source is ceil(w/16) x ceil(h/16).
-    let qp = zenjpegai::tensor::Tensor::<i32>::from_vec(
+    let qp = jpegai::tensor::Tensor::<i32>::from_vec(
         1,
         h.div_ceil(16),
         w.div_ceil(16),
         vec![-2; (h.div_ceil(16)) * (w.div_ceil(16))],
     )
     .expect("qp map");
-    let qm = zenjpegai::tools::qualmap::QualityMap::from_qp(&qp).expect("quality map");
+    let qm = jpegai::tools::qualmap::QualityMap::from_qp(&qp).expect("quality map");
     let (stream, context, _) = Encoder::new(models())
         .encode_image_report(
             yuv(w, h, (1, 1), 8).as_view(),
@@ -509,7 +508,7 @@ fn quality_map_roundtrip() {
 #[test]
 fn approximate_precision_roundtrip() {
     let params = EncodeParams {
-        precision: zenjpegai::nn::fast::Precision::Approximate,
+        precision: jpegai::nn::fast::Precision::Approximate,
         ..EncodeParams::default()
     };
     let pic = roundtrip(yuv(96, 64, (1, 1), 8), params);

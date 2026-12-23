@@ -48,11 +48,13 @@ New here? Start with [`CONTRIBUTING.md`](CONTRIBUTING.md): setup, code map, how 
 
 ## Use
 
+Use `jpeg-ai` in Cargo.toml and `jpegai` in Rust. The optional `cli` feature builds the `zenjpegai` executable.
+
 ```rust
-let decoder = zenjpegai::Decoder::new("path/to/jpeg-ai-reference-software/models");
-let encoder = zenjpegai::Encoder::new("path/to/jpeg-ai-reference-software/models");
+let decoder = jpegai::Decoder::new("path/to/jpeg-ai-reference-software/models");
+let encoder = jpegai::Encoder::new("path/to/jpeg-ai-reference-software/models");
 let image = decoder.decode_image(&std::fs::read("picture.bits")?)?;
-let stream = encoder.encode_image(image.as_view(), zenjpegai::EncodeParams::default())?;
+let stream = encoder.encode_image(image.as_view(), jpegai::EncodeParams::default())?;
 ```
 
 `decode_image` returns a zenpixels `ImageBuf` with interleaved RGB or separate Y, Cb

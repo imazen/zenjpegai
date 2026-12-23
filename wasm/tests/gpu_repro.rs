@@ -7,8 +7,8 @@
 
 use std::sync::Arc;
 
-use zenjpegai::nn::fast::Engine;
-use zenjpegai::weights::packed::PackedBundle;
+use jpegai::nn::fast::Engine;
+use jpegai::weights::packed::PackedBundle;
 use zenjpegai_gpu::{ContextOptions, GpuContext, GpuDecoder};
 
 #[test]
@@ -32,7 +32,7 @@ fn car_bpp75_returns_error_not_panic() {
     let decoder = GpuDecoder::with_engine(
         Arc::new(ctx),
         Box::new(bundle),
-        Engine::with(zenjpegai::nn::fast::Tier::detect(), false),
+        Engine::with(jpegai::nn::fast::Tier::detect(), false),
     );
     let stream = std::fs::read(dir.join("car_bpp75.jai")).unwrap();
     match decoder.decode_to_gpu(&stream) {

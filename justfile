@@ -24,7 +24,7 @@ test:
 
 # Shared pool and environment selectors require one test thread for isolation.
 test-nn-memory:
-    cargo test -p zenjpegai --lib --tests --examples --features unstable-internals -- --test-threads=1
+    cargo test -p jpeg-ai --lib --tests --examples --features unstable-internals -- --test-threads=1
 
 clip-fixture:
     python3 scripts/ref_vectors/clip_checkpoint_fixture.py src/weights/fixtures/clip_test.pth.hex
@@ -88,8 +88,8 @@ inventory-oracle:
 
 # Local PR inventory gates, including reference-backed conformance and the probe oracle.
 inventory-check:
-    cargo fmt -p zenjpegai -p zenjpegai-gpu -p zenjpegai-wasm
-    cargo fmt -p zenjpegai -p zenjpegai-gpu -p zenjpegai-wasm --check
+    cargo fmt -p jpeg-ai -p zenjpegai-gpu -p zenjpegai-wasm
+    cargo fmt -p jpeg-ai -p zenjpegai-gpu -p zenjpegai-wasm --check
     cargo clippy --all-targets --all-features -- -D warnings
     ZENJPEGAI_REF={{ref}} cargo test --lib --tests --all-features -- --skip tiers_and_threads
     just inventory-oracle

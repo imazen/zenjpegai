@@ -6,13 +6,13 @@
 //! `scripts/ref_vectors/dump_filters.py`) for the planes the reference handed to its filters.
 use std::time::Instant;
 
-use zenjpegai::container::Codestream;
-use zenjpegai::decoder::read_headers;
-use zenjpegai::decoder::reconstruct::Planes;
-use zenjpegai::filters::{FilterContext, FilterState, efe_linear, efe_nonlinear};
-use zenjpegai::model::ModelDir;
-use zenjpegai::nn::fast::Engine;
-use zenjpegai::tensor::Tensor;
+use jpegai::container::Codestream;
+use jpegai::decoder::read_headers;
+use jpegai::decoder::reconstruct::Planes;
+use jpegai::filters::{FilterContext, FilterState, efe_linear, efe_nonlinear};
+use jpegai::model::ModelDir;
+use jpegai::nn::fast::Engine;
+use jpegai::tensor::Tensor;
 
 fn load(dir: &std::path::Path, prefix: &str) -> Option<Planes> {
     let manifest = std::fs::read_to_string(dir.join("manifest.txt")).unwrap();
