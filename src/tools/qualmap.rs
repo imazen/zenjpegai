@@ -49,10 +49,10 @@ const ZERO_FRACTIONS: [f32; 7] = [0.25, 0.5, 0.70, 0.80, 0.90, 0.95, 0.99];
 impl QualityMap {
     /// Construct a map from row-major indices at latent resolution.
     ///
-    /// `indices` must contain `height * width` entries. Values outside `-8..=8` are
-    /// clamped to that interval, as in the codec's quality-map generator.
+    /// Both dimensions must be positive. `indices` must contain `height * width` entries.
+    /// Values outside `-8..=8` are clamped to that interval.
     pub fn from_indices(height: usize, width: usize, indices: &[i32]) -> Result<Self> {
-        if height.checked_mul(width) != Some(indices.len()) {
+        if height == 0 || width == 0 || height.checked_mul(width) != Some(indices.len()) {
             return Err(Error::InvalidArgument(
                 "quality map: index count does not match its shape",
             ));
@@ -401,6 +401,8 @@ mod tests {
         assert_eq!((map.qp.h, map.qp.w), (2, 3));
         assert_eq!(map.qp.data, [-8, -8, 0, 8, 8, 8]);
         assert!(QualityMap::from_indices(3, 3, &indices).is_err());
+        assert!(QualityMap::from_indices(0, 1, &[]).is_err());
+        assert!(QualityMap::from_indices(1, 0, &[]).is_err());
         assert!(QualityMap::from_indices(usize::MAX, 2, &indices).is_err());
     }
 
