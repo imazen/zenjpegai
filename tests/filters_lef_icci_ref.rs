@@ -10,15 +10,15 @@
 
 mod common;
 use common::{RefTensor, icci_header_from_dump, load_dump, ref_root, vector_dir};
+use jpegai::container::{Codestream, Marker};
+use jpegai::decoder::reconstruct::Planes;
+use jpegai::decoder::{Headers, read_headers};
+use jpegai::filters::{icci, lef};
+use jpegai::header::{PictureHeader, ToolHeader};
+use jpegai::model::ModelDir;
+use jpegai::nn::fast::{Engine, Tier};
+use jpegai::tensor::Tensor;
 use std::collections::HashMap;
-use zenjpegai::container::{Codestream, Marker};
-use zenjpegai::decoder::reconstruct::Planes;
-use zenjpegai::decoder::{Headers, read_headers};
-use zenjpegai::filters::{icci, lef};
-use zenjpegai::header::{PictureHeader, ToolHeader};
-use zenjpegai::model::ModelDir;
-use zenjpegai::nn::fast::{Engine, Tier};
-use zenjpegai::tensor::Tensor;
 
 fn max_abs_diff(want: &[f32], got: &[f32]) -> f32 {
     assert_eq!(want.len(), got.len());
@@ -333,8 +333,8 @@ fn lef_img01_base_eiccitiles_lef_bpp050() {
 /// and every stream is decoded twice (second decode must be identical).
 #[test]
 fn decoder_api_on_filter_streams() {
-    use zenjpegai::decoder::output::quantize_plane;
-    let dec = zenjpegai::Decoder::new(ref_root().join("models"));
+    use jpegai::decoder::output::quantize_plane;
+    let dec = jpegai::Decoder::new(ref_root().join("models"));
     for name in [
         "img30_base_lef_bpp050",
         "img30_base_eicci_bpp050",

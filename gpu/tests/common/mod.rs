@@ -3,7 +3,7 @@
 
 use std::sync::OnceLock;
 
-use zenjpegai::tensor::Tensor;
+use jpegai::tensor::Tensor;
 use zenjpegai_gpu::{ContextOptions, GpuContext};
 
 /// The adapter under test. The *caller* chooses it (see `just gpu-test`):

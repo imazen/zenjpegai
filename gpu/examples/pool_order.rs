@@ -12,13 +12,13 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
-use zenjpegai::container::Codestream;
-use zenjpegai::decoder::read_headers;
-use zenjpegai::decoder::reconstruct::synthesize;
-use zenjpegai::header::{OperatingPoint, SynthesisTiling};
-use zenjpegai::model::ModelDir;
-use zenjpegai::nn::fast::Engine;
-use zenjpegai::tensor::Tensor;
+use jpegai::container::Codestream;
+use jpegai::decoder::read_headers;
+use jpegai::decoder::reconstruct::synthesize;
+use jpegai::header::{OperatingPoint, SynthesisTiling};
+use jpegai::model::ModelDir;
+use jpegai::nn::fast::Engine;
+use jpegai::tensor::Tensor;
 use zenjpegai_gpu::{ContextOptions, GpuContext, GpuSynthesis, Workspace};
 
 fn latents(h: usize, w: usize) -> [Tensor<f32>; 2] {
@@ -41,7 +41,7 @@ fn latents(h: usize, w: usize) -> [Tensor<f32>; 2] {
 fn run_once(
     syn: &GpuSynthesis,
     ws: &mut Workspace,
-    hdr: &zenjpegai::header::PictureHeader,
+    hdr: &jpegai::header::PictureHeader,
     y: &[Tensor<f32>; 2],
 ) -> (f64, Option<f64>) {
     let t = Instant::now();

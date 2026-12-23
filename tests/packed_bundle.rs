@@ -4,11 +4,11 @@
 
 mod common;
 use common::{ref_root, vector_dir};
-use zenjpegai::Decoder;
-use zenjpegai::header::OperatingPoint;
-use zenjpegai::model::{self, ModelDir};
-use zenjpegai::nn::fast::{Engine, Tier};
-use zenjpegai::weights::packed::{PackedBundle, Recorder};
+use jpegai::Decoder;
+use jpegai::header::OperatingPoint;
+use jpegai::model::{self, ModelDir};
+use jpegai::nn::fast::{Engine, Tier};
+use jpegai::weights::packed::{PackedBundle, Recorder};
 
 fn pack(ids: &[usize], ops: &[OperatingPoint], common: bool, synthesis: bool) -> Vec<u8> {
     let eng = Engine::with(Tier::Scalar, false);
@@ -122,8 +122,8 @@ fn pack_f16(ids: &[usize], ops: &[OperatingPoint], common: bool, synthesis: bool
 /// `vr_vec.c` byte for byte. Checked tensor by tensor against the `.pth` originals.
 #[test]
 fn zjb2_members_hold_rounded_f16_and_exact_integers() {
-    use zenjpegai::model::ModelSource;
-    use zenjpegai::weights::{Checkpoint, DType, f16};
+    use jpegai::model::ModelSource;
+    use jpegai::weights::{Checkpoint, DType, f16};
     let bundle = PackedBundle::parse(pack_f16(&[1], &[OperatingPoint::Bop], true, true)).unwrap();
     assert_eq!(bundle.paths().count(), 4);
     for rel in bundle.paths().map(str::to_string).collect::<Vec<_>>() {

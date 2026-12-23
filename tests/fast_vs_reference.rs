@@ -1,9 +1,9 @@
 //! The numeric contract: the fast layers are bit-identical to `nn::reference` on every SIMD
 //! tier this machine has, for every block size, with and without threading.
 
-use zenjpegai::nn::fast::{BTensor, Engine, PackedConv, PackedConvTranspose, Tier};
-use zenjpegai::nn::{Conv2d, ConvTranspose2d, reference};
-use zenjpegai::tensor::Tensor;
+use jpegai::nn::fast::{BTensor, Engine, PackedConv, PackedConvTranspose, Tier};
+use jpegai::nn::{Conv2d, ConvTranspose2d, reference};
+use jpegai::tensor::Tensor;
 
 /// Small deterministic generator (xorshift); values in roughly [-2, 2] with a few exact zeros.
 struct Rng(u64);
@@ -387,7 +387,7 @@ fn pixel_shuffle_and_layout_helpers_match_reference() {
             let bx = BTensor::from_planar_par(&eng, &x, v).unwrap();
             assert_eq!(bx.data, BTensor::from_planar(&x, v).unwrap().data);
             assert_eq!(bx.to_planar_par(&eng).unwrap().data, x.data);
-            let got = zenjpegai::nn::fast::pixel_shuffle(&eng, &bx, r).unwrap();
+            let got = jpegai::nn::fast::pixel_shuffle(&eng, &bx, r).unwrap();
             assert_bits_eq("pixel_shuffle", &eng, &want, &got.to_planar().unwrap());
             let padded = bx.pad_par(&eng, 1, 2, 3, 0).unwrap();
             assert_eq!(padded.data, bx.pad(1, 2, 3, 0).unwrap().data);
@@ -400,7 +400,7 @@ fn pixel_shuffle_and_layout_helpers_match_reference() {
 /// Depthwise 3x3 (the transformer blocks' `dwconv`): own kernel, same contract.
 #[test]
 fn depthwise_conv_bit_identical() {
-    use zenjpegai::nn::fast::PackedDepthwise;
+    use jpegai::nn::fast::PackedDepthwise;
     let mut rng = Rng(0xD1CE);
     for &(ch, h, w, bias) in &[
         (32usize, 5usize, 9usize, false),
@@ -437,7 +437,7 @@ fn depthwise_conv_bit_identical() {
 /// single-threaded engine (there is no separate reference implementation of these ops).
 #[test]
 fn attention_math_is_tier_independent() {
-    use zenjpegai::nn::fast::math;
+    use jpegai::nn::fast::math;
     let mut rng = Rng(0xA77E);
     let (dim, h, w) = (32usize, 7usize, 13usize);
     let qkv = Tensor::from_vec(3 * dim, h, w, rng.vec(3 * dim * h * w)).unwrap();
@@ -485,8 +485,8 @@ fn attention_math_is_tier_independent() {
 /// wrap-around (huge biases).
 #[test]
 fn int_conv_matches_scalar_loops() {
-    use zenjpegai::nn::fast::PackedIntConv;
-    use zenjpegai::tensor::Tensor;
+    use jpegai::nn::fast::PackedIntConv;
+    use jpegai::tensor::Tensor;
 
     let mut r = Rng(0x1234_5678_9abc_def1);
     let mut next = move || {

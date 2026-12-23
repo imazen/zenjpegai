@@ -16,7 +16,7 @@ default = []
 # Rayon inside wasm through wasm-bindgen-rayon: needs SharedArrayBuffer (a cross-origin isolated
 # page), a nightly toolchain with -Z build-std and +atomics,+bulk-memory,+mutable-globals.
 # Built by `web/scripts/build-wasm.sh threads`; the default build is single-threaded SIMD128.
-threads = ["zenjpegai/parallel", "dep:wasm-bindgen-rayon", "dep:rayon"]
+threads = ["jpegai/parallel", "dep:wasm-bindgen-rayon", "dep:rayon"]
 # WebGPU synthesis through the `zenjpegai-gpu` crate (wgpu): adds the async `initGpu`,
 # `gpuStatus` and `present` exports, and gives `decode` a GPU path that falls back to the CPU
 # engine on any GpuError. Built by `web/scripts/build-wasm.sh webgpu` as `pkg-webgpu`.
@@ -29,7 +29,7 @@ gpu = [
 ]
 
 [dependencies]
-zenjpegai = { path = "..", default-features = false, features = ["std", "unstable-internals", "wasm-clock"] }
+jpegai = { package = "jpeg-ai", path = "..", default-features = false, features = ["std", "unstable-internals", "wasm-clock"] }
 zenjpegai-gpu = { path = "../gpu", default-features = false, optional = true }
 wgpu = { version = "30.0.1", default-features = false, features = ["webgpu"], optional = true }
 web-sys = { version = "0.3.104", features = ["OffscreenCanvas"], optional = true }

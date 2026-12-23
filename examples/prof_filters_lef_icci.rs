@@ -8,13 +8,13 @@
 //! eICCI networks.
 use std::time::Instant;
 
-use zenjpegai::container::Codestream;
-use zenjpegai::decoder::read_headers;
-use zenjpegai::decoder::reconstruct::Planes;
-use zenjpegai::filters::{icci, lef};
-use zenjpegai::model::ModelDir;
-use zenjpegai::nn::fast::Engine;
-use zenjpegai::tensor::Tensor;
+use jpegai::container::Codestream;
+use jpegai::decoder::read_headers;
+use jpegai::decoder::reconstruct::Planes;
+use jpegai::filters::{icci, lef};
+use jpegai::model::ModelDir;
+use jpegai::nn::fast::Engine;
+use jpegai::tensor::Tensor;
 
 struct Dump {
     manifest: String,

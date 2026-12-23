@@ -1,6 +1,6 @@
 #![allow(dead_code)]
 
-use zenjpegai::zenpixels::{
+use jpegai::zenpixels::{
     AlphaMode, BitPacking, ColorSpace, ImageBuf, ImageSignalView, ImageView, PixelBuf, PixelFormat,
     SampleLayout, SampleType,
 };

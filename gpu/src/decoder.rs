@@ -3,17 +3,17 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use zenjpegai::container::Codestream;
-use zenjpegai::decoder::output;
-use zenjpegai::decoder::reconstruct::{Planes, post_process_latent, reconstruct_latent_with};
-use zenjpegai::decoder::{Headers, decode_entropy_stage_progressive, read_headers};
-use zenjpegai::filters::{self, FilterContext};
-use zenjpegai::header::{ColourTransform, OperatingPoint, PictureHeader};
-use zenjpegai::mans::AnsTables;
-use zenjpegai::model::{self, CommonModel, ModelSource};
-use zenjpegai::nn::fast::Engine;
-use zenjpegai::tensor::Tensor;
-use zenjpegai::zenpixels::ImageBuf;
+use jpegai::container::Codestream;
+use jpegai::decoder::output;
+use jpegai::decoder::reconstruct::{Planes, post_process_latent, reconstruct_latent_with};
+use jpegai::decoder::{Headers, decode_entropy_stage_progressive, read_headers};
+use jpegai::filters::{self, FilterContext};
+use jpegai::header::{ColourTransform, OperatingPoint, PictureHeader};
+use jpegai::mans::AnsTables;
+use jpegai::model::{self, CommonModel, ModelSource};
+use jpegai::nn::fast::Engine;
+use jpegai::tensor::Tensor;
+use jpegai::zenpixels::ImageBuf;
 
 use crate::context::GpuContext;
 use crate::error::{GpuError, Result};
@@ -67,7 +67,7 @@ fn presentable(headers: &Headers) -> bool {
     let h = &headers.picture;
     h.bit_depth == 8
         && (h.s_ver, h.s_hor, h.c_ver, h.c_hor) == (1, 1, 1, 1)
-        && h.colour_transform == zenjpegai::header::ColourTransform::Bt709
+        && h.colour_transform == jpegai::header::ColourTransform::Bt709
         && !headers.tools.any_post_filter()
 }
 
@@ -86,7 +86,7 @@ pub enum GpuOut {
     /// map and no additional submission.
     RgbaReadback,
     /// Convert to the stream's output format on the GPU (the same arithmetic
-    /// `zenjpegai::decoder::output::finish` runs on the CPU) and stage the packed `u16`
+    /// `jpegai::decoder::output::finish` runs on the CPU) and stage the packed `u16`
     /// samples — half the bytes of the `f32` planes. Streams the GPU conversion does not cover
     /// (post-filters, coded chroma ≠ source, custom transform) fall back to `Planes`.
     /// `GpuDecoder::finish_image` reads the result; `finish` keeps working too (it re-copies
@@ -115,7 +115,7 @@ pub(crate) fn rgba_texture(ctx: &GpuContext, h: usize, w: usize) -> wgpu::Textur
 }
 
 /// The GPU output conversion [`GpuOut::Quantized`] asks for, or `None` when it cannot produce
-/// what `zenjpegai::decoder::output::finish` would: post-filters run on the CPU planes, coded
+/// what `jpegai::decoder::output::finish` would: post-filters run on the CPU planes, coded
 /// chroma in a different subsampling than the source needs bicubic upsampling first, and the
 /// custom colour transform is unsupported everywhere.
 fn quantized_spec(headers: &Headers) -> Option<OutSpec> {
@@ -171,7 +171,7 @@ fn quantized_spec(headers: &Headers) -> Option<OutSpec> {
     }
 }
 
-/// `rec[:, :out_h:sv, :out_w:sh]` like `zenjpegai::decoder::reconstruct::synthesize`.
+/// `rec[:, :out_h:sv, :out_w:sh]` like `jpegai::decoder::reconstruct::synthesize`.
 fn to_planes(hdr: &PictureHeader, rec: &Tensor<f32>) -> Result<Planes> {
     let out_h = hdr.height as usize - hdr.diff_display_height as usize;
     let out_w = hdr.width as usize - hdr.diff_display_width as usize;
@@ -210,7 +210,7 @@ pub struct GpuDecoder {
     max_channels: [Option<u16>; 2],
     cache: Mutex<HashMap<(usize, OperatingPoint), Arc<ModelSet>>>,
     workspace: Mutex<Option<Workspace>>,
-    icci_nets: zenjpegai::model::icci::NetCache,
+    icci_nets: jpegai::model::icci::NetCache,
 }
 
 impl GpuDecoder {
@@ -244,7 +244,7 @@ impl GpuDecoder {
     }
 
     /// Progressive decode: read only the first `luma` / `chroma` latent channels (the
-    /// reference's `num_decode_chs`), like `zenjpegai::Decoder::max_channels`. `None` decodes
+    /// reference's `num_decode_chs`), like `jpegai::Decoder::max_channels`. `None` decodes
     /// all of them.
     pub fn max_channels(mut self, luma: Option<u16>, chroma: Option<u16>) -> Self {
         self.max_channels = [luma, chroma];
@@ -349,7 +349,7 @@ impl GpuDecoder {
         max_channels: [Option<u16>; 2],
         stop: &dyn enough::Stop,
     ) -> Result<GpuDecoded> {
-        stop.check().map_err(zenjpegai::Error::from)?;
+        stop.check().map_err(jpegai::Error::from)?;
         let t = now();
         let cs = Codestream::parse(stream)?;
         let headers = read_headers(&cs)?;
@@ -358,14 +358,12 @@ impl GpuDecoder {
         let default_op = *hdr
             .synthesis_transforms
             .first()
-            .ok_or(zenjpegai::Error::InvalidData(
-                "no synthesis transform listed",
-            ))?;
+            .ok_or(jpegai::Error::InvalidData("no synthesis transform listed"))?;
         let op = match self.operating_point {
             None => default_op,
             Some(op) if hdr.synthesis_transforms.contains(&op) => op,
             Some(_) => {
-                return Err(zenjpegai::Error::InvalidArgument(
+                return Err(jpegai::Error::InvalidArgument(
                     "the stream does not allow the requested operating point",
                 )
                 .into());
@@ -391,7 +389,7 @@ impl GpuDecoder {
         post_process_latent(hdr, &headers.tools, 1, &ent_uv, &mut luv)?;
         phases.latent_host_ns = since(t);
         // The last point a stop can still keep work off the GPU.
-        stop.check().map_err(zenjpegai::Error::from)?;
+        stop.check().map_err(jpegai::Error::from)?;
 
         // Decide the tail before borrowing the workspace: for presentable pictures the RGBA
         // conversion (and its staged readback for `RgbaReadback`) rides along in the decode's
@@ -470,9 +468,9 @@ impl GpuDecoder {
         decoded: &mut GpuDecoded,
         stop: &dyn enough::Stop,
     ) -> Result<Planes> {
-        stop.check().map_err(zenjpegai::Error::from)?;
+        stop.check().map_err(jpegai::Error::from)?;
         let rec = decoded.picture.read_planes().await?;
-        stop.check().map_err(zenjpegai::Error::from)?;
+        stop.check().map_err(jpegai::Error::from)?;
         to_planes(&decoded.headers.picture, &rec)
     }
 
@@ -516,10 +514,10 @@ impl GpuDecoder {
         mut decoded: GpuDecoded,
         stop: &dyn enough::Stop,
     ) -> Result<(ImageBuf, Timing)> {
-        stop.check().map_err(zenjpegai::Error::from)?;
+        stop.check().map_err(jpegai::Error::from)?;
         let image = if decoded.picture.staged_output().is_some() {
             let (_, samples) = decoded.picture.read_output().await?;
-            stop.check().map_err(zenjpegai::Error::from)?;
+            stop.check().map_err(jpegai::Error::from)?;
             output::image_from_quantized(
                 &decoded.headers.picture,
                 &decoded.headers.rendering,

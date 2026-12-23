@@ -12,9 +12,9 @@ use std::thread;
 use std::time::Duration;
 
 use common::{ref_root, vector_dir, vectors_root};
-use zenjpegai::encoder::{EncodeParams, Encoder};
-use zenjpegai::header::OperatingPoint;
-use zenjpegai::{BudgetPolicy, Decoder, Error, MemoryBudget, estimate_encode_memory};
+use jpegai::encoder::{EncodeParams, Encoder};
+use jpegai::header::OperatingPoint;
+use jpegai::{BudgetPolicy, Decoder, Error, MemoryBudget, estimate_encode_memory};
 
 /// The tracked counters are process-wide and a `MemoryWatch` sees every thread's charges;
 /// serialise every test in this file so a measurement cannot catch a neighbour's allocations.
@@ -29,17 +29,17 @@ static SERIAL: Mutex<()> = Mutex::new(());
 fn measured(
     name: &str,
 ) -> (
-    zenjpegai::MemoryReport,
-    zenjpegai::MemoryReport,
-    zenjpegai::MemoryEstimate,
+    jpegai::MemoryReport,
+    jpegai::MemoryReport,
+    jpegai::MemoryEstimate,
 ) {
     let stream = std::fs::read(vector_dir(name).join("stream.bits")).unwrap();
-    let pool = zenjpegai::nn::fast::pool_limit();
+    let pool = jpegai::nn::fast::pool_limit();
     let mut reports = Vec::new();
     let mut est = None;
     for limit in [0, pool] {
-        zenjpegai::nn::fast::set_pool_limit(limit);
-        zenjpegai::nn::fast::release_buffers();
+        jpegai::nn::fast::set_pool_limit(limit);
+        jpegai::nn::fast::release_buffers();
         let decoder = Decoder::new(ref_root().join("models"));
         let e = decoder.estimate_memory(&stream).unwrap();
         let (_picture, report) = decoder
@@ -48,7 +48,7 @@ fn measured(
         reports.push(report);
         est = Some(e);
     }
-    zenjpegai::nn::fast::set_pool_limit(pool);
+    jpegai::nn::fast::set_pool_limit(pool);
     // The second estimate was taken under the real pool limit, so its peak_bytes() carries
     // the pool's true cap (live_bytes is the same in both).
     (reports[0], reports[1], est.unwrap())
@@ -100,8 +100,8 @@ fn estimate_covers_tracked_peak_six_cases() {
 #[test]
 fn estimate_covers_tracked_peak_every_vector() {
     let _s = SERIAL.lock().unwrap();
-    let pool = zenjpegai::nn::fast::pool_limit();
-    zenjpegai::nn::fast::set_pool_limit(0);
+    let pool = jpegai::nn::fast::pool_limit();
+    jpegai::nn::fast::set_pool_limit(0);
     let mut checked = 0;
     let mut skipped = Vec::new();
     let mut violations = Vec::new();
@@ -131,7 +131,7 @@ fn estimate_covers_tracked_peak_every_vector() {
         }
         checked += 1;
     }
-    zenjpegai::nn::fast::set_pool_limit(pool);
+    jpegai::nn::fast::set_pool_limit(pool);
     eprintln!("estimate>=tracked checked on {checked} vectors; skipped {skipped:?}");
     assert!(checked >= 40, "only {checked} vectors checked");
     assert!(
@@ -148,9 +148,9 @@ fn independent_region_peak_fits_the_estimate_across_worker_counts() {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let name = "img01_base_off_indregions_threads8_m2";
-    let pool_limit = zenjpegai::nn::fast::pool_limit();
+    let pool_limit = jpegai::nn::fast::pool_limit();
     // Both fresh decodes in measured() must run with the recycle pool disabled.
-    zenjpegai::nn::fast::set_pool_limit(0);
+    jpegai::nn::fast::set_pool_limit(0);
     let peaks = [1, 2, 3, 4, 8].map(|workers| {
         let (first, second, estimate) = rayon::ThreadPoolBuilder::new()
             .num_threads(workers)
@@ -159,7 +159,7 @@ fn independent_region_peak_fits_the_estimate_across_worker_counts() {
             .install(|| measured(name));
         (workers, estimate.live_bytes, [first, second])
     });
-    zenjpegai::nn::fast::set_pool_limit(pool_limit);
+    jpegai::nn::fast::set_pool_limit(pool_limit);
     for (workers, estimate, reports) in peaks {
         for report in reports {
             let peak = report.tracked_peak_bytes;
@@ -278,7 +278,7 @@ fn estimate_covers_tracked_peak_encode() {
     );
 
     // Rate-matched encode (`encode_to_bpp` keeps the source + several trial streams alive).
-    let watch = zenjpegai::MemoryWatch::new();
+    let watch = jpegai::MemoryWatch::new();
     let (stream2, _m) = encoder
         .encode_image_to_bpp(
             common::pixels::rgb_input(&picture),
@@ -364,8 +364,8 @@ fn native_reports_measure_fresh_encode_and_decode() {
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let stream = std::fs::read(vector_dir("img30_base_off_bpp050").join("stream.bits")).unwrap();
     let models = ref_root().join("models");
-    let pool = zenjpegai::nn::fast::pool_limit();
-    zenjpegai::nn::fast::set_pool_limit(0);
+    let pool = jpegai::nn::fast::pool_limit();
+    jpegai::nn::fast::set_pool_limit(0);
     let results = (|| {
         let stop = &enough::Unstoppable;
         let (image, stats) =
@@ -378,7 +378,7 @@ fn native_reports_measure_fresh_encode_and_decode() {
         )?;
         Ok::<_, whereat::At<Error>>((stats.memory, report))
     })();
-    zenjpegai::nn::fast::set_pool_limit(pool);
+    jpegai::nn::fast::set_pool_limit(pool);
     let (decode, encode) = results.unwrap();
     assert!(decode.tracked_peak_bytes > 0);
     assert!(encode.tracked_peak_bytes > 0);

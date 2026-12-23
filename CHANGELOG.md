@@ -4,6 +4,8 @@
 
 ### Changed
 
+- The Cargo package is now `jpeg-ai` and the Rust library is `jpegai`. The CLI remains `zenjpegai`.
+
 - Non-overlapping 2x2 transposed convolution reads the original input directly,
   retaining its existing parity weights and accumulation order without a padded
   copy. Independent planar-reference checks cover tiny/odd shapes and channel tails.

@@ -10,19 +10,19 @@ publish = false
 
 [features]
 default = ["parallel", "avx512", "pth"]
-# Threaded CPU stages (entropy threads, hyper-decoder, context model) through zenjpegai/parallel.
-parallel = ["zenjpegai/parallel"]
+# Threaded CPU stages (entropy threads, hyper-decoder, context model) through jpegai/parallel.
+parallel = ["jpegai/parallel"]
 # AVX-512 kernels for the CPU stages (and the CPU side of the benchmarks).
-avx512 = ["zenjpegai/avx512"]
+avx512 = ["jpegai/avx512"]
 # Read upstream `.pth` checkpoints directly, which the tests and `gpu_bench` do through
 # `ModelDir`. A browser build that supplies packed weights itself does not need it.
-pth = ["zenjpegai/pth"]
+pth = ["jpegai/pth"]
 # Tests that need a GPU adapter, the upstream checkpoints and the reference vectors. With this
 # feature on, a missing adapter or missing data is a hard failure. Run through `just gpu-test`.
 gpu-tests = ["pth"]
 
 [dependencies]
-zenjpegai = { path = "..", default-features = false, features = ["std", "unstable-internals"] }
+jpegai = { package = "jpeg-ai", path = "..", default-features = false, features = ["std", "unstable-internals"] }
 enough = { version = "0.4.4", default-features = false }
 wgpu = { version = "30.0.1", default-features = false, features = ["std", "wgsl", "vulkan", "metal", "dx12", "webgpu"] }
 bytemuck = { version = "1.25.2", features = ["derive"] }

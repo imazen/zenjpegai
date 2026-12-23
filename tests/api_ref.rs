@@ -5,7 +5,7 @@ mod common;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use common::{ref_root, vector_dir};
-use zenjpegai::{Decoder, Error};
+use jpegai::{Decoder, Error};
 
 /// Trips once it has been asked `after` times.
 struct StopAfter {
@@ -144,9 +144,9 @@ const MEASURED_LIVE_ENCODE: [(u64, u64, bool, u64); 4] = [
 
 #[test]
 fn encode_memory_estimate_covers_the_measured_peaks() {
-    use zenjpegai::header::OperatingPoint;
+    use jpegai::header::OperatingPoint;
     for (w, h, rate_matched, measured) in MEASURED_LIVE_ENCODE {
-        let est = zenjpegai::estimate_encode_memory(w, h, OperatingPoint::Bop, rate_matched);
+        let est = jpegai::estimate_encode_memory(w, h, OperatingPoint::Bop, rate_matched);
         assert!(
             est.live_bytes >= measured && est.live_bytes <= 2 * measured,
             "{w}x{h} rate_matched={rate_matched}: estimated {} for a measured {measured}",
@@ -159,7 +159,7 @@ fn encode_memory_estimate_covers_the_measured_peaks() {
 /// `EncodeLimits` must refuse before any checkpoint or picture-sized buffer is touched.
 #[test]
 fn encode_limits_reject_from_the_size_alone() {
-    use zenjpegai::EncodeLimits;
+    use jpegai::EncodeLimits;
     // A models directory that does not exist: a limit violation must surface before any
     // checkpoint is touched.
     let nowhere = ref_root().join("no-such-models-dir");
@@ -169,11 +169,11 @@ fn encode_limits_reject_from_the_size_alone() {
         EncodeLimits::none().with_max_dimensions(559, 888),
         EncodeLimits::none().with_max_memory(100 << 20),
     ] {
-        let err = zenjpegai::Encoder::new(&nowhere)
+        let err = jpegai::Encoder::new(&nowhere)
             .limits(limits)
             .encode_image(
                 common::pixels::rgb_input(&image),
-                zenjpegai::EncodeParams::default(),
+                jpegai::EncodeParams::default(),
             )
             .unwrap_err();
         assert!(matches!(err.error(), Error::LimitExceeded(_)), "{err:?}");
@@ -182,7 +182,7 @@ fn encode_limits_reject_from_the_size_alone() {
 
 #[test]
 fn limits_reject_from_the_header_alone() {
-    use zenjpegai::Limits;
+    use jpegai::Limits;
     let stream = big_stream();
     // A models directory that does not exist: a limit violation must surface before any
     // checkpoint is touched.

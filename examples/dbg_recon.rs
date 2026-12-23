@@ -2,13 +2,13 @@
 //! decoder dump. usage: dbg_recon <vector_dir>   (ZENJPEGAI_THREADS=1 for single-threaded)
 use std::time::Instant;
 
-use zenjpegai::container::Codestream;
-use zenjpegai::decoder::output::{RgbPlanes, quantize, to_rgb_planes};
-use zenjpegai::decoder::reconstruct::{reconstruct_latent, synthesize};
-use zenjpegai::decoder::{decode_entropy_stage, read_headers};
-use zenjpegai::mans::AnsTables;
-use zenjpegai::model::ModelDir;
-use zenjpegai::nn::fast::{Engine, Tier};
+use jpegai::container::Codestream;
+use jpegai::decoder::output::{RgbPlanes, quantize, to_rgb_planes};
+use jpegai::decoder::reconstruct::{reconstruct_latent, synthesize};
+use jpegai::decoder::{decode_entropy_stage, read_headers};
+use jpegai::mans::AnsTables;
+use jpegai::model::ModelDir;
+use jpegai::nn::fast::{Engine, Tier};
 
 fn stats(name: &str, want: &[f32], got: &[f32]) {
     assert_eq!(want.len(), got.len(), "{name}: length");

@@ -3,8 +3,8 @@
 
 mod common;
 
-use zenjpegai::container::{Codestream, CodestreamWriter, Marker};
-use zenjpegai::{Decoder, EncodeParams, Encoder, QualityMap};
+use jpegai::container::{Codestream, CodestreamWriter, Marker};
+use jpegai::{Decoder, EncodeParams, Encoder, QualityMap};
 use zenpixels::{
     AlphaMode, BitPacking, ChromaSiting, Cicp, ColorSpace, ContentLightLevel, DiffuseWhite,
     HdrMetadata, HlgMode, HlgRendering, ImageView, MasteringDisplay, MatrixCoefficients, PixelBuf,
@@ -151,7 +151,7 @@ fn padded_yuv10_preserves_pq_and_hlg_matrix_range_and_siting() {
         .into_iter()
         .flat_map(|codes| codes.iter().copied().flat_map(u16::to_le_bytes))
         .collect();
-    let yuv = zenjpegai::encoder::read_yuv("test_97x65_420_10bit.yuv", &raw).unwrap();
+    let yuv = jpegai::encoder::read_yuv("test_97x65_420_10bit.yuv", &raw).unwrap();
     let params = EncodeParams::default();
     let untagged = encoder
         .encode_image(ImageView::from_primary(yuv.as_view()), params)
@@ -370,12 +370,12 @@ fn external_hdr_context_restores_reference_white_and_hlg_display_conditions() {
 #[cfg(feature = "zencodec")]
 #[test]
 fn adapter_job_metadata_writes_the_same_hdr_as_pixel_metadata() {
+    use jpegai::codec::{JpegAiDecoderConfig, JpegAiEncoderConfig};
+    use jpegai::{Engine, model::ModelDir};
     use std::sync::Arc;
     use zencodec::Metadata;
     use zencodec::decode::{Decode, DecodeJob, DecoderConfig};
     use zencodec::encode::{EncodeJob, Encoder as _, EncoderConfig};
-    use zenjpegai::codec::{JpegAiDecoderConfig, JpegAiEncoderConfig};
-    use zenjpegai::{Engine, model::ModelDir};
     use zenpixels::ColorOrigin;
 
     let root = common::ref_root().join("models");

@@ -3,6 +3,14 @@
 //! A port of the JPEG AI reference software (the "VM"). See `PORTING.md` for the
 //! module-by-module map to the upstream Python/C++ sources and the parity test that
 //! gates each one.
+//!
+//! The Cargo package is `jpeg-ai`. Import the library as `jpegai`.
+//!
+//! ```
+//! use jpegai::EncodeParams;
+//!
+//! let params = EncodeParams::default();
+//! ```
 #![forbid(unsafe_code)]
 #![cfg_attr(not(feature = "std"), no_std)]
 // Without `unstable-internals`, `nn`/`model`/`tools`/`mans`/`bitio`/`container`/`tensor`/

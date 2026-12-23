@@ -12,18 +12,16 @@
 
 mod common;
 use common::{icci_header_from_dump, load_dump, load_fixed_decoder_dump, ref_root, vector_dir};
-use zenjpegai::container::{Codestream, Marker};
-use zenjpegai::decoder::output::{finish_image, quantize_plane, to_source_format};
-use zenjpegai::decoder::reconstruct::{
-    Planes, post_process_latent, reconstruct_latent, synthesize,
-};
-use zenjpegai::decoder::{Headers, decode_entropy_stage, read_headers};
-use zenjpegai::filters::FilterContext;
-use zenjpegai::header::{PictureHeader, RenderingInfo, ToolHeader};
-use zenjpegai::mans::AnsTables;
-use zenjpegai::model::ModelDir;
-use zenjpegai::nn::fast::{Engine, Tier};
-use zenjpegai::tensor::Tensor;
+use jpegai::container::{Codestream, Marker};
+use jpegai::decoder::output::{finish_image, quantize_plane, to_source_format};
+use jpegai::decoder::reconstruct::{Planes, post_process_latent, reconstruct_latent, synthesize};
+use jpegai::decoder::{Headers, decode_entropy_stage, read_headers};
+use jpegai::filters::FilterContext;
+use jpegai::header::{PictureHeader, RenderingInfo, ToolHeader};
+use jpegai::mans::AnsTables;
+use jpegai::model::ModelDir;
+use jpegai::nn::fast::{Engine, Tier};
+use jpegai::tensor::Tensor;
 
 fn max_abs_diff(want: &[f32], got: &[f32]) -> f32 {
     assert_eq!(want.len(), got.len());
@@ -78,7 +76,7 @@ fn decode_with(cs: &Codestream<'_>, eng: &Engine, headers: &Headers) -> (Picture
         icci_nets: &Default::default(),
         stop: &enough::Unstoppable,
     };
-    let filtered = zenjpegai::filters::apply(&ctx, planes.clone()).unwrap();
+    let filtered = jpegai::filters::apply(&ctx, planes.clone()).unwrap();
     let psi = [ly.psi, luv.psi];
     (
         hdr,
@@ -105,7 +103,7 @@ fn check(name: &str) {
     let ours = check_dump(name, &hdr, &d, &dump);
 
     // The one-call API must produce exactly the same samples.
-    let decoder = zenjpegai::Decoder::new(ref_root().join("models"));
+    let decoder = jpegai::Decoder::new(ref_root().join("models"));
     let api = common::pixels::image_codes(&decoder.decode_image(&stream).unwrap());
     assert!(
         api == ours,
@@ -117,7 +115,7 @@ fn check(name: &str) {
 fn native_output_matches_reference_samples() {
     use zenpixels::{ImageSignalView, PlaneRole, SampleType};
 
-    let decoder = zenjpegai::Decoder::new(ref_root().join("models"));
+    let decoder = jpegai::Decoder::new(ref_root().join("models"));
     for (name, depth, factors) in [
         ("img30_base_off_bpp050", 8, None),
         ("img30yuv444_base_off_bpp050", 8, Some((1, 1))),
@@ -305,7 +303,7 @@ fn user_data_is_passed_through() {
     let dir = vector_dir("img30_base_off_udi_m1");
     let stream = std::fs::read(dir.join("stream.bits")).unwrap();
     let payload = std::fs::read(dir.join("../../inputs/udi_payload.bin")).unwrap();
-    let headers = zenjpegai::Decoder::new(ref_root().join("models"))
+    let headers = jpegai::Decoder::new(ref_root().join("models"))
         .read_headers(&stream)
         .unwrap();
     assert_eq!(headers.user_data.as_deref(), Some(&payload[..]));
@@ -325,8 +323,8 @@ fn progressive_decode_matches_reference() {
             sub.display()
         );
         let dump = load_dump(&sub);
-        let decoder = zenjpegai::Decoder::new(ref_root().join("models"))
-            .max_channels(Some(luma), Some(chroma));
+        let decoder =
+            jpegai::Decoder::new(ref_root().join("models")).max_channels(Some(luma), Some(chroma));
         let image = decoder.decode_image(&stream).unwrap();
         assert!(image.as_view().primary().into_packed().is_some());
         let img = common::pixels::image_codes(&image);
@@ -439,7 +437,7 @@ fn serial_and_pooled_decoders_agree_bit_for_bit() {
     ] {
         let stream = std::fs::read(vector_dir(name).join("stream.bits")).unwrap();
         let samples = |parallel: bool| {
-            let dec = zenjpegai::Decoder::with_engine(
+            let dec = jpegai::Decoder::with_engine(
                 ref_root().join("models"),
                 Engine::with(Tier::detect(), parallel),
             );

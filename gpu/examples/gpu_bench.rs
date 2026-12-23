@@ -28,14 +28,14 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
-use zenjpegai::Decoder;
-use zenjpegai::container::Codestream;
-use zenjpegai::decoder::read_headers;
-use zenjpegai::decoder::reconstruct::synthesize;
-use zenjpegai::header::{OperatingPoint, PictureHeader, SynthesisTiling};
-use zenjpegai::model::ModelDir;
-use zenjpegai::nn::fast::Engine;
-use zenjpegai::tensor::Tensor;
+use jpegai::Decoder;
+use jpegai::container::Codestream;
+use jpegai::decoder::read_headers;
+use jpegai::decoder::reconstruct::synthesize;
+use jpegai::header::{OperatingPoint, PictureHeader, SynthesisTiling};
+use jpegai::model::ModelDir;
+use jpegai::nn::fast::Engine;
+use jpegai::tensor::Tensor;
 use zenjpegai_gpu::{ContextOptions, GpuContext, GpuDecoder, GpuOut, GpuSynthesis, Workspace};
 
 fn median(v: &mut [f64]) -> f64 {

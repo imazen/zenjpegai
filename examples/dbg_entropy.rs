@@ -1,9 +1,9 @@
 //! Scratch: compare the Rust entropy stage with a reference dump (decoder- or encoder-side).
 //! usage: dbg_entropy <vector_dir> [enc]
-use zenjpegai::container::Codestream;
-use zenjpegai::decoder::{decode_entropy_stage, read_headers};
-use zenjpegai::mans::AnsTables;
-use zenjpegai::model::ModelDir;
+use jpegai::container::Codestream;
+use jpegai::decoder::{decode_entropy_stage, read_headers};
+use jpegai::mans::AnsTables;
+use jpegai::model::ModelDir;
 
 fn main() {
     let dir = std::path::PathBuf::from(std::env::args().nth(1).unwrap());
@@ -54,7 +54,7 @@ fn main() {
         hdr.model_id, hdr.beta_displacement_log, hdr.regions
     );
     let models = ModelDir::new(std::env::var("ZENJPEGAI_REF").unwrap() + "/models");
-    let eng = zenjpegai::nn::fast::Engine::new();
+    let eng = jpegai::nn::fast::Engine::new();
     let y = models.load_common(hdr.model_id as usize, 0, &eng).unwrap();
     let uv = models.load_common(hdr.model_id as usize, 1, &eng).unwrap();
     let out = decode_entropy_stage(&AnsTables::new(), &cs, hdr, [&y, &uv]).unwrap();

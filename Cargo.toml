@@ -1,5 +1,5 @@
 [package]
-name = "zenjpegai"
+name = "jpeg-ai"
 version = "0.0.1"
 edition = "2024"
 license = "AGPL-3.0-only OR LicenseRef-Imazen-Commercial"
@@ -8,13 +8,16 @@ rust-version = "1.89"
 description = "JPEG AI (ISO/IEC 6048-1 | ITU-T T.840.1) learned image codec in safe Rust — a port of the JPEG AI reference software"
 homepage = "https://github.com/imazen/zenjpegai"
 repository = "https://github.com/imazen/zenjpegai"
-documentation = "https://docs.rs/zenjpegai"
+documentation = "https://docs.rs/jpeg-ai"
 categories = ["multimedia::images", "multimedia::encoding", "encoding"]
 keywords = ["jpeg-ai", "image", "decoder", "encoder", "codec"]
 readme = "README.md"
 autobenches = false
 
 include = ["/src", "LICENSE-AGPL3", "LICENSE-COMMERCIAL", "upstream-notices", "README.md", "CHANGELOG.md"]
+
+[lib]
+name = "jpegai"
 
 [workspace]
 members = [".", "gpu", "wasm"]

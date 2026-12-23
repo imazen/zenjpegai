@@ -19,7 +19,7 @@ resolves from the event loop; on native the same futures drive `device.poll`). B
 
 ```rust
 use std::sync::Arc;
-use zenjpegai::model::ModelBundle;
+use jpegai::model::ModelBundle;
 use zenjpegai_gpu::{Blitter, ContextOptions, GpuContext, GpuDecoder, GpuError};
 
 // Once per page. Err(GpuError::NoAdapter) = no WebGPU (or only a software adapter): use the CPU
@@ -266,6 +266,6 @@ presentation path.
   channels of one pixel.
 - `src/plan.rs`: records a network into a list of dispatches, assigns tensors to pooled buffers by
   lifetime, replays it as one compute pass.
-- `src/synthesis.rs`: the transforms (names and crops mirror `zenjpegai::model::synthesis`),
+- `src/synthesis.rs`: the transforms (names and crops mirror `jpegai::model::synthesis`),
   tiling, picture-level buffers, timing.
 - `src/decoder.rs`, `src/present.rs`: whole-stream decoding, texture output, blit.

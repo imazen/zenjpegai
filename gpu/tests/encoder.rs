@@ -6,11 +6,11 @@
 mod common;
 use common::pixels::{image_codes, rgb_fixture, rgb_input};
 use common::{context_arc, models_dir};
-use zenjpegai::encoder::{EncodeParams, Encoder};
-use zenjpegai::header::OperatingPoint;
-use zenjpegai::model::ModelDir;
-use zenjpegai::zenpixels::{ImageView, PixelBuf};
-use zenjpegai::{Decoder, Engine};
+use jpegai::encoder::{EncodeParams, Encoder};
+use jpegai::header::OperatingPoint;
+use jpegai::model::ModelDir;
+use jpegai::zenpixels::{ImageView, PixelBuf};
+use jpegai::{Decoder, Engine};
 use zenjpegai_gpu::GpuEncoder;
 
 /// A deterministic small RGB picture (a smooth ramp, so codec error is exercised too).
@@ -81,7 +81,7 @@ fn gpu_encode_yuv_source_matches_cpu() {
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| std::path::PathBuf::from("/mnt/v/output/zenjpegai/reference/vectors"));
     let raw = std::fs::read(vecroot.join("_inputs/img30_560x888_8bit_444.yuv")).unwrap();
-    let src = zenjpegai::encoder::read_yuv("img30_560x888_8bit_444.yuv", &raw).unwrap();
+    let src = jpegai::encoder::read_yuv("img30_560x888_8bit_444.yuv", &raw).unwrap();
     let view = ImageView::from_primary(src.as_view());
     let params = EncodeParams {
         model_id: 1,
@@ -132,7 +132,7 @@ fn gpu_encode_yuv_source_matches_cpu() {
 
 #[test]
 fn gpu_host_rgb10_carries_pq_and_hlg() {
-    use zenjpegai::zenpixels::{
+    use jpegai::zenpixels::{
         BitPacking, Cicp, ColorSpace, ContentLightLevel, HdrMetadata, MasteringDisplay,
         PixelFormat, Primaries, SampleLayout, Transfer,
     };

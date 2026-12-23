@@ -1,5 +1,5 @@
-//! Every WGSL kernel against the plain-loop oracle of the core crate (`zenjpegai::nn::reference`,
-//! `zenjpegai::nn::fast::math` for the attention pieces) on random tensors.
+//! Every WGSL kernel against the plain-loop oracle of the core crate (`jpegai::nn::reference`,
+//! `jpegai::nn::fast::math` for the attention pieces) on random tensors.
 //!
 //! GPU float results are not bit-identical to the CPU contract (drivers choose whether to fuse
 //! multiply-adds, reductions run in a different order), so each test asserts a bound and prints
@@ -8,10 +8,10 @@
 
 mod common;
 use common::{Rng, context, max_abs, max_mag};
+use jpegai::nn::fast::{Engine, math};
+use jpegai::nn::{Conv2d, ConvTranspose2d, reference};
+use jpegai::tensor::Tensor;
 use std::sync::{Arc, Mutex};
-use zenjpegai::nn::fast::{Engine, math};
-use zenjpegai::nn::{Conv2d, ConvTranspose2d, reference};
-use zenjpegai::tensor::Tensor;
 use zenjpegai_gpu::kernels::{Act, Pointwise};
 use zenjpegai_gpu::layers::{GpuConv, GpuConvTranspose, GpuDepthwise, GpuLayerNorm, f32_buffer};
 use zenjpegai_gpu::plan::{Graph, Pool, T};

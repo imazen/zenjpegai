@@ -3,7 +3,7 @@
 //! The conv-heavy analysis transforms run on the GPU (`GpuAnalysis`), the
 //! resulting `y_hat`/`uv_hat` latents read back, and the rest of the encode —
 //! hyper-latents, RDLR, headers, arithmetic coding — runs on the CPU via
-//! `zenjpegai::encoder::Encoder::encode_latents`, the same seam the parity
+//! `jpegai::encoder::Encoder::encode_latents`, the same seam the parity
 //! tests use. The GPU latents differ from the CPU path's by a small amount
 //! (same order as the CPU-vs-PyTorch analysis gap the reference encoder
 //! tolerates, ~1e-4), so this produces a *valid* JPEG AI codestream, not a
@@ -12,20 +12,20 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use zenjpegai::header::RenderingInfo;
-use zenjpegai::zenpixels::ImageView;
+use jpegai::header::RenderingInfo;
+use jpegai::zenpixels::ImageView;
 
-use zenjpegai::encoder::{
+use jpegai::encoder::{
     EncodeParams, Encoder, HYPER_DOWNSCALE, LATENT_DOWNSCALE, analysis_tiles_with, preprocess,
 };
-use zenjpegai::header::{LATENT_CHANNELS, OperatingPoint};
-use zenjpegai::model::ModelSource;
-use zenjpegai::model::common::Z_OFFSET;
-use zenjpegai::model::hyper_encoder::HyperEncoder;
-use zenjpegai::model::load_hyper_encoder;
-use zenjpegai::nn::fast::{BTensor, Engine};
-use zenjpegai::tensor::Tensor;
-use zenjpegai::tools::regions::Area;
+use jpegai::header::{LATENT_CHANNELS, OperatingPoint};
+use jpegai::model::ModelSource;
+use jpegai::model::common::Z_OFFSET;
+use jpegai::model::hyper_encoder::HyperEncoder;
+use jpegai::model::load_hyper_encoder;
+use jpegai::nn::fast::{BTensor, Engine};
+use jpegai::tensor::Tensor;
+use jpegai::tools::regions::Area;
 
 use crate::analysis::GpuAnalysis;
 use crate::context::GpuContext;
@@ -198,11 +198,11 @@ impl GpuEncoder {
         params: EncodeParams,
     ) -> Result<Vec<u8>> {
         // Raw latents carry no source metadata — BT.709 4:4:4, like `Encoder::encode_latents`.
-        let meta = zenjpegai::encoder::SourceMeta::resolve(
+        let meta = jpegai::encoder::SourceMeta::resolve(
             1,
             1,
             8,
-            zenjpegai::header::ColourTransform::Bt709,
+            jpegai::header::ColourTransform::Bt709,
             params.c_ver,
             params.c_hor,
         )
@@ -223,7 +223,7 @@ impl GpuEncoder {
         chroma: &Tensor<f32>,
         model_id: usize,
         params: EncodeParams,
-        meta: &zenjpegai::encoder::SourceMeta,
+        meta: &jpegai::encoder::SourceMeta,
         rendering: &RenderingInfo,
     ) -> Result<Vec<u8>> {
         for ccs in 0..2 {
@@ -291,7 +291,7 @@ impl GpuEncoder {
         chroma: &Tensor<f32>,
         model_id: usize,
         params: EncodeParams,
-        meta: &zenjpegai::encoder::SourceMeta,
+        meta: &jpegai::encoder::SourceMeta,
         rendering: &RenderingInfo,
     ) -> Result<Vec<u8>> {
         let hyper = self.hyper(model_id, params.op)?;

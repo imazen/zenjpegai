@@ -8,14 +8,14 @@
 
 mod common;
 use common::{RefTensor, load_dump, ref_root, vector_dir};
+use jpegai::container::{Codestream, Marker};
+use jpegai::decoder::read_headers;
+use jpegai::decoder::reconstruct::Planes;
+use jpegai::filters::{FilterContext, FilterState, efe_linear, efe_nonlinear};
+use jpegai::model::ModelDir;
+use jpegai::nn::fast::{Engine, Tier};
+use jpegai::tensor::Tensor;
 use std::collections::HashMap;
-use zenjpegai::container::{Codestream, Marker};
-use zenjpegai::decoder::read_headers;
-use zenjpegai::decoder::reconstruct::Planes;
-use zenjpegai::filters::{FilterContext, FilterState, efe_linear, efe_nonlinear};
-use zenjpegai::model::ModelDir;
-use zenjpegai::nn::fast::{Engine, Tier};
-use zenjpegai::tensor::Tensor;
 
 /// Largest absolute error allowed on a filtered plane (range 0..255).
 const BOUND: f32 = 2e-4;

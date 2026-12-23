@@ -4,7 +4,7 @@
 
 mod common;
 
-use zenjpegai::codec::JpegAiDecoderConfig;
+use jpegai::codec::JpegAiDecoderConfig;
 
 #[test]
 fn check_inventory_passes_on_every_reference_stream() {

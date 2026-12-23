@@ -18,9 +18,9 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
 
+use jpegai::nn::fast::{Engine, Tier};
+use jpegai::zenpixels::ImageSignalView;
 use wasm_bindgen::prelude::*;
-use zenjpegai::nn::fast::{Engine, Tier};
-use zenjpegai::zenpixels::ImageSignalView;
 use zenjpegai_gpu::{Blitter, ContextOptions, GpuContext, GpuDecoder, GpuError, GpuOut, Timing};
 
 use crate::{decode_cpu_opts, js_err, rgb_to_rgba, set, set_rgba, state};

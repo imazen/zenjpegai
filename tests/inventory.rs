@@ -2,12 +2,12 @@
 //! walker reads only the picture header (for the quality-map flag) and the rendering info.
 #![cfg(feature = "zencodec")]
 
+use jpegai::bitio::BitWriter;
+use jpegai::codec::JpegAiDecoderConfig;
+use jpegai::container::{CodestreamWriter, Marker};
+use jpegai::header::{Cicp, Clli, RenderingInfo};
 use zencodec::decode::{DecodeJob, DecoderConfig};
 use zencodec::inventory::{Inventory, PartId};
-use zenjpegai::bitio::BitWriter;
-use zenjpegai::codec::JpegAiDecoderConfig;
-use zenjpegai::container::{CodestreamWriter, Marker};
-use zenjpegai::header::{Cicp, Clli, RenderingInfo};
 
 const PIH_HEX: &str = "011103401f00338000008a32c5001800";
 
@@ -192,8 +192,8 @@ fn bytes_after_the_header_fields_are_split_off() {
 
 // ── review round 1 ───────────────────────────────────────────────────
 
+use jpegai::header::{Mdcv, PictureHeader, QualityMapHeader, Regions, ToolHeader};
 use zencodec::inventory::{Disposition, Part};
-use zenjpegai::header::{Mdcv, PictureHeader, QualityMapHeader, Regions, ToolHeader};
 
 fn part_at(inv: &Inventory, at: u64) -> &Part {
     inv.parts()

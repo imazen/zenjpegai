@@ -7,7 +7,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use enough::{Stop, StopReason, Unstoppable};
-use zenjpegai::{BudgetPolicy, Error, MemoryBudget};
+use jpegai::{BudgetPolicy, Error, MemoryBudget};
 
 /// A stop token the test flips from another thread.
 struct FlagStop(Arc<AtomicBool>);

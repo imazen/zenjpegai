@@ -7,15 +7,15 @@ mod common;
 use std::sync::Arc;
 
 use common::{ref_root, vector_dir};
+use jpegai::codec::{JpegAiDecoderConfig, JpegAiEncoderConfig};
+use jpegai::container::{Codestream, CodestreamWriter, Marker};
+use jpegai::header::{Cicp, Clli, RenderingInfo};
+use jpegai::model::ModelDir;
+use jpegai::nn::fast::Engine;
+use jpegai::{EncodeLimits, EncodeParams};
 use zencodec::decode::{ColorAuthority, Decode, DecodeJob, DecoderConfig};
 use zencodec::encode::{EncodeJob, Encoder as _, EncoderConfig as _, Fidelity};
 use zencodec::errors::CategorizedError;
-use zenjpegai::codec::{JpegAiDecoderConfig, JpegAiEncoderConfig};
-use zenjpegai::container::{Codestream, CodestreamWriter, Marker};
-use zenjpegai::header::{Cicp, Clli, RenderingInfo};
-use zenjpegai::model::ModelDir;
-use zenjpegai::nn::fast::Engine;
-use zenjpegai::{EncodeLimits, EncodeParams};
 use zenpixels::{AlphaMode, ColorSpace, PixelFormat, SampleLayout};
 
 const UNTAGGED_RGB: ColorSpace = ColorSpace::untagged(3, AlphaMode::None);
@@ -24,10 +24,10 @@ const UNTAGGED_RGB: ColorSpace = ColorSpace::untagged(3, AlphaMode::None);
 fn decode_matches_the_plain_api_bit_for_bit() {
     let stream = std::fs::read(vector_dir("img01_base_off_bpp050").join("stream.bits")).unwrap();
 
-    let direct = zenjpegai::Decoder::new(ref_root().join("models"));
+    let direct = jpegai::Decoder::new(ref_root().join("models"));
     let want = direct.decode_image(&stream).unwrap();
     let want = want.as_view().primary().into_packed().unwrap();
-    let models: Arc<dyn zenjpegai::model::ModelSource + Send + Sync> =
+    let models: Arc<dyn jpegai::model::ModelSource + Send + Sync> =
         Arc::new(ModelDir::new(ref_root().join("models")));
     let config = JpegAiDecoderConfig::new(models, Engine::new());
     let job = config.clone().job();
@@ -58,7 +58,7 @@ fn decode_matches_the_plain_api_bit_for_bit() {
 fn rgb10_output_info_matches_cropped_decode_and_signaled_color() {
     use zenpixels::{BitPacking, Cicp as PixelCicp, ContentLightLevel};
 
-    let encoder = zenjpegai::Encoder::new(ref_root().join("models"));
+    let encoder = jpegai::Encoder::new(ref_root().join("models"));
     let input = common::pixels::rgb_fixture(
         97,
         65,
@@ -196,7 +196,7 @@ fn advertised_rgb_encodings_preserve_the_expected_precision() {
     );
 
     let (width, height) = (64, 64);
-    let encoder = zenjpegai::Encoder::new(ref_root().join("models"));
+    let encoder = jpegai::Encoder::new(ref_root().join("models"));
     let config = JpegAiEncoderConfig::new(models(), Engine::new());
     for format in formats {
         let bit_depth = format.layout().effective_bits();
@@ -262,10 +262,10 @@ fn advertised_rgb_encodings_preserve_the_expected_precision() {
 #[test]
 fn resource_estimate_is_same_order_of_magnitude_as_the_calibrated_one() {
     let stream = std::fs::read(vector_dir("img01_base_off_bpp050").join("stream.bits")).unwrap();
-    let direct = zenjpegai::Decoder::new(ref_root().join("models"));
+    let direct = jpegai::Decoder::new(ref_root().join("models"));
     let calibrated = direct.estimate_memory(&stream).unwrap();
 
-    let models: Arc<dyn zenjpegai::model::ModelSource + Send + Sync> =
+    let models: Arc<dyn jpegai::model::ModelSource + Send + Sync> =
         Arc::new(ModelDir::new(ref_root().join("models")));
     let config = JpegAiDecoderConfig::new(models, Engine::new());
     let image = zencodec::estimate::ImageCharacteristics::new(
@@ -288,7 +288,7 @@ fn resource_estimate_is_same_order_of_magnitude_as_the_calibrated_one() {
 // Encode side
 // ===========================================================================
 
-fn models() -> Arc<dyn zenjpegai::model::ModelSource + Send + Sync> {
+fn models() -> Arc<dyn jpegai::model::ModelSource + Send + Sync> {
     Arc::new(ModelDir::new(ref_root().join("models")))
 }
 
@@ -296,7 +296,7 @@ fn models() -> Arc<dyn zenjpegai::model::ModelSource + Send + Sync> {
 /// encode source every test below shares, so no PNG reader is needed.
 fn decoded_rgb8() -> zenpixels::ImageBuf {
     let stream = std::fs::read(vector_dir("img01_base_off_bpp050").join("stream.bits")).unwrap();
-    let img = zenjpegai::Decoder::new(ref_root().join("models"))
+    let img = jpegai::Decoder::new(ref_root().join("models"))
         .decode_image(&stream)
         .unwrap();
     assert_eq!(rgb8_view(&img).format().layout().effective_bits(), 8);
@@ -313,7 +313,7 @@ fn encode_matches_the_plain_api_byte_for_byte() {
     let img = decoded_rgb8();
     let params = EncodeParams::default();
 
-    let direct = zenjpegai::Encoder::new(ref_root().join("models"))
+    let direct = jpegai::Encoder::new(ref_root().join("models"))
         .encode_image(img.as_view(), params)
         .unwrap();
 
@@ -337,7 +337,7 @@ fn rate_matched_encode_matches_the_plain_api() {
     let img = decoded_rgb8();
     let params = EncodeParams::default();
 
-    let (direct, matched) = zenjpegai::Encoder::new(ref_root().join("models"))
+    let (direct, matched) = jpegai::Encoder::new(ref_root().join("models"))
         .encode_image_to_bpp(img.as_view(), 0.5, params)
         .unwrap();
 
@@ -357,7 +357,7 @@ fn rate_matched_encode_matches_the_plain_api() {
     assert_eq!(out.data(), direct.as_slice());
     let reported = out
         .extensions()
-        .get::<zenjpegai::encoder::RateMatch>()
+        .get::<jpegai::encoder::RateMatch>()
         .unwrap();
     assert_eq!(*reported, matched);
 }
@@ -372,7 +372,7 @@ fn encode_rgb10_matches_the_plain_api() {
         .collect();
     let input = common::pixels::rgb_fixture(img.width(), img.height(), 10, samples);
     let params = EncodeParams::default();
-    let direct = zenjpegai::Encoder::new(ref_root().join("models"))
+    let direct = jpegai::Encoder::new(ref_root().join("models"))
         .encode_image(common::pixels::rgb_input(&input), params)
         .unwrap();
     let out = JpegAiEncoderConfig::new(models(), Engine::new())
@@ -453,7 +453,7 @@ fn encode_job_limits_are_enforced() {
     );
 
     // Generous limits are a pass-through.
-    let direct = zenjpegai::Encoder::new(ref_root().join("models"))
+    let direct = jpegai::Encoder::new(ref_root().join("models"))
         .encode_image(img.as_view(), EncodeParams::default())
         .unwrap();
     let out = config
@@ -538,10 +538,10 @@ fn encode_resource_estimate_is_the_calibrated_model() {
         zenpixels::PixelFormat::RGB8_SRGB,
     );
     let compute = zencodec::estimate::ComputeEnvironment::conservative();
-    let calibrated = zenjpegai::estimate_encode_memory(
+    let calibrated = jpegai::estimate_encode_memory(
         u64::from(img.width()),
         u64::from(img.height()),
-        zenjpegai::header::OperatingPoint::Bop,
+        jpegai::header::OperatingPoint::Bop,
         false,
     );
 
@@ -557,10 +557,10 @@ fn encode_resource_estimate_is_the_calibrated_model() {
     let est_rm = JpegAiEncoderConfig::new(models(), Engine::new())
         .target_bpp(Some(0.5))
         .estimate_encode_resources(&image, &compute);
-    let calibrated_rm = zenjpegai::estimate_encode_memory(
+    let calibrated_rm = jpegai::estimate_encode_memory(
         u64::from(img.width()),
         u64::from(img.height()),
-        zenjpegai::header::OperatingPoint::Bop,
+        jpegai::header::OperatingPoint::Bop,
         true,
     );
     assert_eq!(

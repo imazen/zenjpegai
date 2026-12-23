@@ -19,17 +19,17 @@ use common::{
     StagedDecode, decode_staged, decode_staged_with, icci_header_from_dump, load_dump,
     load_fixed_decoder_dump, ref_root, vector_dir,
 };
+use jpegai::container::{Codestream, Marker};
+use jpegai::decoder::output::{finish_image, quantize_plane};
+use jpegai::decoder::{Headers, read_headers};
+use jpegai::encoder::{EncodeParams, Encoder};
+use jpegai::header::RenderingInfo;
+use jpegai::header::{OperatingPoint, PictureHeader, ToolHeader};
+use jpegai::model::{self, ModelDir, ModelSource};
+use jpegai::nn::fast::{Engine, Tier};
+use jpegai::weights::packed::{PackedBundle, Recorder};
+use jpegai::weights::{Checkpoint, DType, f16};
 use std::collections::BTreeMap;
-use zenjpegai::container::{Codestream, Marker};
-use zenjpegai::decoder::output::{finish_image, quantize_plane};
-use zenjpegai::decoder::{Headers, read_headers};
-use zenjpegai::encoder::{EncodeParams, Encoder};
-use zenjpegai::header::RenderingInfo;
-use zenjpegai::header::{OperatingPoint, PictureHeader, ToolHeader};
-use zenjpegai::model::{self, ModelDir, ModelSource};
-use zenjpegai::nn::fast::{Engine, Tier};
-use zenjpegai::weights::packed::{PackedBundle, Recorder};
-use zenjpegai::weights::{Checkpoint, DType, f16};
 
 fn pack(ids: &[usize], ops: &[OperatingPoint], common_part: bool, synthesis: bool) -> Vec<u8> {
     let eng = Engine::with(Tier::Scalar, false);
@@ -121,11 +121,11 @@ impl BundleCache {
 struct F16Source<'a> {
     bundle: &'a PackedBundle,
     /// f16-packed eICCI network checkpoints, by their `models/` path.
-    extra: zenjpegai::model::ModelBundle,
+    extra: jpegai::model::ModelBundle,
 }
 
 impl ModelSource for F16Source<'_> {
-    fn read(&self, rel: &str) -> Result<std::borrow::Cow<'_, [u8]>, zenjpegai::Error> {
+    fn read(&self, rel: &str) -> Result<std::borrow::Cow<'_, [u8]>, jpegai::Error> {
         self.bundle.read(rel).or_else(|_| self.extra.read(rel))
     }
 }
@@ -137,8 +137,8 @@ fn f16_icci_nets(
     tools: &ToolHeader,
     op: OperatingPoint,
     pth: &ModelDir,
-) -> zenjpegai::model::ModelBundle {
-    let mut extra = zenjpegai::model::ModelBundle::new();
+) -> jpegai::model::ModelBundle {
+    let mut extra = jpegai::model::ModelBundle::new();
     if tools.icci.is_none() {
         return extra;
     }
@@ -147,7 +147,7 @@ fn f16_icci_nets(
         let file = pth.read(&rel).unwrap();
         let ck = Checkpoint::parse(&file).unwrap();
         let names: Vec<String> = ck.tensor_names().map(str::to_owned).collect();
-        let zjm = zenjpegai::weights::packed::write_zjm_f16(&ck, &names).unwrap();
+        let zjm = jpegai::weights::packed::write_zjm_f16(&ck, &names).unwrap();
         extra.insert(rel, zjm);
     }
     extra
@@ -165,7 +165,7 @@ fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
 /// (RGB interleaved or the YUV planes concatenated).
 fn samples_pair(
     hdr: &PictureHeader,
-    filtered: &zenjpegai::decoder::reconstruct::Planes,
+    filtered: &jpegai::decoder::reconstruct::Planes,
     dump: &std::collections::HashMap<String, common::RefTensor>,
 ) -> (Vec<u16>, Vec<u16>) {
     let depth = hdr.bit_depth;

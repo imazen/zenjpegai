@@ -5,8 +5,8 @@
 
 use std::collections::HashMap;
 
-use zenjpegai::nn::{Conv2d, ConvTranspose2d, reference};
-use zenjpegai::tensor::Tensor;
+use jpegai::nn::{Conv2d, ConvTranspose2d, reference};
+use jpegai::tensor::Tensor;
 
 struct Arr {
     shape: Vec<usize>,
@@ -139,7 +139,7 @@ fn bilinear_align_corners_matches_torch() {
     let t = load("bilinear_align_corners");
     for i in 0..8 {
         let (x, want) = (tensor(&t[&format!("x{i}")]), tensor(&t[&format!("y{i}")]));
-        let got = zenjpegai::nn::resize_bilinear(&x, want.h, want.w).unwrap();
+        let got = jpegai::nn::resize_bilinear(&x, want.h, want.w).unwrap();
         let worst = got
             .data
             .iter()
@@ -166,7 +166,7 @@ fn bicubic_align_corners_matches_torch() {
     let t = load("bicubic_align_corners");
     for i in 0..6 {
         let (x, want) = (tensor(&t[&format!("x{i}")]), tensor(&t[&format!("y{i}")]));
-        let got = zenjpegai::decoder::output::resize_bicubic(&x, want.h, want.w).unwrap();
+        let got = jpegai::decoder::output::resize_bicubic(&x, want.h, want.w).unwrap();
         let worst = got
             .data
             .iter()
