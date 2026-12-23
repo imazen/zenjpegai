@@ -14,6 +14,9 @@
   dumps; `decode_ref` is now 50/50. Also fixed `estimate_memory`'s `tools`-arg call in
   `fuzz/fuzz_targets/common.rs`.
 
+- Fill residual variance scaling blocks directly. This removes one temporary
+  allocation per channel and handles empty planes without panicking.
+
 ### QUEUED BREAKING CHANGES
 <!-- Breaking changes that will ship together in the next major (or minor for 0.x) release. -->
 - `EncodeParams` no longer derives `Eq` (the new `eicci` config carries `f32` loss weights).
