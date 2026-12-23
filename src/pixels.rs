@@ -2,8 +2,8 @@
 
 use alloc::vec::Vec;
 use zenpixels::{
-    BitPacking, ChannelOrder, ColorSpace, Orientation, PixelView, Primaries, SampleLayout,
-    SampleType, SignalRange, Transfer,
+    AlphaMode, BitPacking, ChannelOrder, Cicp, ColorSpace, HlgMode, Orientation, PixelView,
+    SampleLayout, SampleType, Transfer,
 };
 
 use crate::error::{Error, Result};
@@ -83,33 +83,11 @@ pub(crate) fn sample_packing(storage: SampleType, depth: u8) -> Result<BitPackin
     }
 }
 
-/// Validate the RGB contract shared by the native encoder and its adapter.
+/// Check packed RGB storage independently of its color interpretation.
 pub(crate) fn rgb_code_depth(pixels: &PixelView<'_>) -> Result<u8> {
-    let format = pixels.format();
-    let layout = format.layout();
-    let color_ok = matches!(
-        format.color(),
-        ColorSpace::Rgb {
-            primaries: Primaries::Bt709,
-            transfer: Transfer::Srgb,
-            range: SignalRange::Full,
-            ..
-        } | ColorSpace::Untagged { .. }
-    );
-    if layout.order() != ChannelOrder::Rgb || !color_ok {
-        return Err(Error::Unsupported(
-            "expected full-range sRGB or untagged RGB",
-        ));
-    }
-    if pixels.hdr_ref().is_some()
-        || pixels.origin().is_some_and(|origin| {
-            origin.icc().is_some()
-                || origin
-                    .cicp()
-                    .is_some_and(|cicp| cicp != zenpixels::Cicp::SRGB)
-        })
-    {
-        return Err(Error::Unsupported("RGB color signaling cannot be encoded"));
+    let layout = pixels.format().layout();
+    if layout.order() != ChannelOrder::Rgb {
+        return Err(Error::Unsupported("expected interleaved RGB"));
     }
     if pixels.orientation() != Orientation::Identity {
         return Err(Error::Unsupported("pending RGB orientation"));
@@ -117,24 +95,44 @@ pub(crate) fn rgb_code_depth(pixels: &PixelView<'_>) -> Result<u8> {
     code_depth(layout.sample(), layout.packing())
 }
 
+/// CICP describes the transmitted HLG signal. Display conditions and reference white
+/// require an explicit color context when present on the caller's descriptor.
+pub(crate) fn hdr_cicp(color: &ColorSpace) -> Result<Cicp> {
+    let ColorSpace::Rgb {
+        primaries,
+        transfer,
+        range,
+        alpha: AlphaMode::None,
+        ..
+    } = *color
+    else {
+        return Err(Error::Unsupported("expected RGB HDR color description"));
+    };
+    if !transfer.is_hdr() {
+        return Err(Error::Unsupported("expected a PQ or HLG transfer"));
+    }
+    let transfer = match transfer {
+        Transfer::Hlg(_) => Transfer::Hlg(HlgMode::Scene),
+        _ => transfer,
+    };
+    ColorSpace::rgb(primaries, transfer, range, AlphaMode::None, None)
+        .project_cicp()
+        .map_err(|_| Error::Unsupported("HDR color description is not representable in CICP"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use zenpixels::{Cicp, ColorOrigin, PixelFormat, SampleLayout};
+    use zenpixels::{PixelFormat, SampleLayout};
 
     #[test]
-    fn rgb_input_rejects_msb_packing_and_conflicting_color() {
+    fn rgb_input_rejects_msb_packing() {
         let samples = [0u16; 6];
         let layout = SampleLayout::RGB16
             .try_with_packing(BitPacking::P010)
             .unwrap();
         let format = PixelFormat::RGB16_SRGB.with_layout(layout).unwrap();
         let pixels = PixelView::from_samples(&samples, 2, 1, format).unwrap();
-        assert!(rgb_code_depth(&pixels).is_err());
-
-        let pixels = PixelView::from_samples(&samples, 2, 1, PixelFormat::RGB16_SRGB)
-            .unwrap()
-            .with_origin_owned(ColorOrigin::from_cicp(Cicp::DISPLAY_P3));
         assert!(rgb_code_depth(&pixels).is_err());
     }
 }

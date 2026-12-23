@@ -57,9 +57,27 @@ let stream = encoder.encode_image(image.as_view(), zenjpegai::EncodeParams::defa
 
 `decode_image` returns a zenpixels `ImageBuf` with interleaved RGB or separate Y, Cb
 and Cr planes. Eight-bit codes use `u8`. Ten-bit codes use the low bits of native-endian
-`u16`. The encode example applies to untagged images. See `Encoder::encode_image` for
-the supported input layouts and color signaling. These APIs work with the default
-features. The `zencodec` adapter is optional.
+`u16`. These APIs work with the default features. The optional `zencodec` adapter uses
+the same packed RGB path. Untagged input stays untagged.
+
+#### HDR
+
+Native encoding and decoding support 10-bit BT.2020 PQ and HLG at full or narrow
+range, in interleaved RGB or planar YUV. Set the YUV matrix to BT.2020 non-constant
+luminance and specify chroma siting for 4:2:0. RDI carries those fields as applicable,
+plus optional mastering display and content light levels. The encoder processes the
+signal codes directly. JPEG AI compression is lossy.
+
+With the `zencodec` RGB adapter, supply HDR metadata on the pixels or through
+`EncodeJob::with_unfiltered_metadata`. Both sources must agree where they overlap.
+Probing reports the original CICP. The decoded pixel format describes the active RGB
+signal and retains the source tag separately as provenance.
+
+Use `Encoder::encode_image_with_color_context` for an explicit reference white or
+HLG display conditions. Keep the returned `ColorSpace` with the codestream and pass it
+to `Decoder::decode_image_with_color_context`. The raw stream carries the PQ or HLG
+signal and its static metadata. The external descriptor carries the additional
+rendering context.
 
 ```
 cargo build --release --features cli

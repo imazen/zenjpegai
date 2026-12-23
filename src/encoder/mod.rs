@@ -34,6 +34,7 @@ pub mod msssim;
 pub(crate) mod msssim;
 mod rate;
 mod rdlr;
+pub(crate) mod rendering;
 mod tiles;
 
 pub use colour::{AnalysisInput, SourceImage, SourceMeta, preprocess, preprocess_rgb};
@@ -49,7 +50,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use whereat::{At, at};
-use zenpixels::ImageView;
+use zenpixels::{ColorSpace, ImageView};
 
 use self::colour::{Source, preprocess_source};
 
@@ -551,9 +552,13 @@ impl Encoder {
     /// and 16 bits. The decoder supports 8 and 10 bits. Each row uses its own stride.
     ///
     /// RGB uses the same BT.709 transform as [`Self::encode`]. YUV codes are used at their
-    /// supplied subsampling. Input must be untagged or full-range sRGB for RGB, and
-    /// untagged with full-range codes for YUV. Unsupported signaling, auxiliary image
-    /// groups, pending orientation and crops off the chroma grid return an error.
+    /// supplied subsampling. Tagged inputs carry their color description in RDI.
+    /// Supports full-range sRGB and 10-bit BT.2020 PQ or HLG at full or narrow range.
+    /// Tagged YUV needs its matrix and, for 4:2:0, its chroma siting. Untagged inputs
+    /// keep their codes without assigning a color space.
+    ///
+    /// Use [`Self::encode_image_with_color_context`] when the HDR descriptor includes
+    /// explicit reference white or HLG display conditions.
     pub fn encode_image(
         &self,
         image: ImageView<'_>,
@@ -571,9 +576,36 @@ impl Encoder {
     ) -> core::result::Result<Vec<u8>, At<Error>> {
         let signal = Source::image_signal(image).map_err(|e| at!(e))?;
         let source = Source::Native(&signal);
-        self.encode_inner(&source, params, None, stop, false)
+        self.encode_inner(&source, params, None, stop, false, None)
             .map(|(stream, _)| stream)
             .map_err(|e| at!(e))
+    }
+
+    /// Encode an image and return any external HDR color context required for rendering.
+    ///
+    /// RDI carries the ordinary PQ or HLG signal description. An explicit reference white
+    /// or HLG display rendering travels in the returned `ColorSpace`. Retain it alongside
+    /// the bytes and pass it to [`crate::Decoder::decode_image_with_color_context`]. The
+    /// context carries interpretation only. Encoding does not transform the signal values.
+    pub fn encode_image_with_color_context(
+        &self,
+        image: ImageView<'_>,
+        params: EncodeParams,
+        stop: &dyn enough::Stop,
+    ) -> core::result::Result<(Vec<u8>, Option<ColorSpace>), At<Error>> {
+        let signal = Source::image_signal(image).map_err(|e| at!(e))?;
+        let mut context = None;
+        let (stream, _) = self
+            .encode_inner(
+                &Source::Native(&signal),
+                params,
+                None,
+                stop,
+                false,
+                Some(&mut context),
+            )
+            .map_err(|e| at!(e))?;
+        Ok((stream, context))
     }
 
     /// [`Encoder::encode`] with a quality map: one `qp` in `-8..=8` per *latent* position
@@ -592,6 +624,7 @@ impl Encoder {
             Some(quality_map),
             &enough::Unstoppable,
             false,
+            None,
         )
         .map(|(stream, _)| stream)
         .map_err(|e| at!(e))
@@ -605,9 +638,16 @@ impl Encoder {
         params: EncodeParams,
         stop: &dyn enough::Stop,
     ) -> core::result::Result<Vec<u8>, At<Error>> {
-        self.encode_inner(&Source::Legacy(&src.into()), params, None, stop, false)
-            .map(|(stream, _)| stream)
-            .map_err(|e| at!(e))
+        self.encode_inner(
+            &Source::Legacy(&src.into()),
+            params,
+            None,
+            stop,
+            false,
+            None,
+        )
+        .map(|(stream, _)| stream)
+        .map_err(|e| at!(e))
     }
 
     /// [`Encoder::encode_with`] that also reports the tracked heap the call used (see
@@ -648,6 +688,7 @@ impl Encoder {
                 quality_map,
                 &enough::Unstoppable,
                 true,
+                None,
             )
             .map_err(|e| at!(e))?;
         Self::trace(stream, components, quality_map).map_err(|e| at!(e))
@@ -733,6 +774,7 @@ impl Encoder {
                 width,
                 height,
                 meta,
+                &RenderingInfo::default(),
                 params,
                 quality_map,
                 &enough::Unstoppable,
@@ -753,10 +795,11 @@ impl Encoder {
         quality_map: Option<&QualityMap>,
         stop: &dyn enough::Stop,
         keep_trace: bool,
+        color_context: Option<&mut Option<ColorSpace>>,
     ) -> Result<(Vec<u8>, Vec<Component>)> {
         stop.check()?;
         let _grant = self.check_limits(src.width(), src.height(), params.op, false, stop)?;
-        let meta = src.meta(params.c_ver, params.c_hor)?;
+        let (meta, rendering) = src.describe(params.c_ver, params.c_hor, color_context)?;
         let set = self.model_set(
             self.check_params(src.width(), src.height(), params)?,
             params.op,
@@ -814,6 +857,7 @@ impl Encoder {
             src.width(),
             src.height(),
             &meta,
+            &rendering,
             params,
             quality_map,
             stop,
@@ -882,7 +926,7 @@ impl Encoder {
             return Err(Error::InvalidArgument("target bpp must be positive"));
         }
         let _grant = self.check_limits(src.width(), src.height(), op, true, stop)?;
-        let meta = src.meta(params.c_ver, params.c_hor)?;
+        let (meta, rendering) = src.describe(params.c_ver, params.c_hor, None)?;
         let pixels = (src.width() * src.height()) as f64;
         let input = preprocess_source(src, &meta)?;
         let base_params = EncodeParams { op, ..params };
@@ -966,6 +1010,7 @@ impl Encoder {
                 src.width(),
                 src.height(),
                 &meta,
+                &rendering,
                 params,
                 None,
                 stop,
@@ -1342,6 +1387,7 @@ impl Encoder {
         w: usize,
         h: usize,
         meta: &SourceMeta,
+        rendering: &RenderingInfo,
         params: EncodeParams,
         quality_map: Option<&QualityMap>,
         stop: &dyn enough::Stop,
@@ -1660,7 +1706,7 @@ impl Encoder {
             lef_channel,
         };
         out.substream(Marker::Ton, &tools.write(&hdr)?)?;
-        out.substream(Marker::Rdi, &RenderingInfo::default().write()?)?;
+        out.substream(Marker::Rdi, &rendering.write()?)?;
         for (ccs, marker) in [Marker::Sorp, Marker::Sors].into_iter().enumerate() {
             let regions = &residual_payloads[ccs];
             if hdr.regions.is_some_and(|r| r.independent) {

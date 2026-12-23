@@ -226,13 +226,34 @@ impl Decoder {
         stream: &[u8],
         stop: &dyn enough::Stop,
     ) -> Result<zenpixels::ImageBuf, At<Error>> {
+        self.decode_image_with_color_context(stream, None, stop)
+    }
+
+    /// Decode with external HDR color context from
+    /// [`crate::Encoder::encode_image_with_color_context`].
+    ///
+    /// The color must agree with the stream's 10-bit PQ or HLG primaries, transfer
+    /// and range. The context restores reference white or HLG display conditions.
+    /// It does not change the decoded signal values.
+    pub fn decode_image_with_color_context(
+        &self,
+        stream: &[u8],
+        color_context: Option<&zenpixels::ColorSpace>,
+        stop: &dyn enough::Stop,
+    ) -> Result<zenpixels::ImageBuf, At<Error>> {
         self.decode_to(
             stream,
             self.max_channels,
             None,
             stop,
             |parallel, headers, planes| {
-                finish_image(parallel, &headers.picture, &headers.rendering, planes)
+                finish_image(
+                    parallel,
+                    &headers.picture,
+                    &headers.rendering,
+                    planes,
+                    color_context,
+                )
             },
         )
     }

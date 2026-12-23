@@ -103,7 +103,10 @@ fn rgb_sources_roundtrip_to_rgb() {
 
 #[test]
 fn native_padded_rgb10_encodes_the_same_codes() {
-    use zenpixels::{BitPacking, ImageView, PixelBuf, PixelFormat, PixelRect, SampleLayout};
+    use zenpixels::{
+        AlphaMode, BitPacking, ColorSpace, ImageView, PixelBuf, PixelFormat, PixelRect,
+        SampleLayout,
+    };
 
     let (w, h) = (97, 65);
     let SourceImage::Rgb(legacy) = rgb(w, h, 10) else {
@@ -123,7 +126,7 @@ fn native_padded_rgb10_encodes_the_same_codes() {
     let layout = SampleLayout::RGB16
         .try_with_packing(BitPacking::U10_LSB)
         .unwrap();
-    let format = PixelFormat::RGB16_SRGB.with_layout(layout).unwrap();
+    let format = PixelFormat::new_const(layout, ColorSpace::untagged(3, AlphaMode::None));
     let padded = PixelBuf::from_samples(padded, padded_width as u32, h as u32, format).unwrap();
     let view = padded
         .crop_view(PixelRect::new(0, 0, w as u32, h as u32))

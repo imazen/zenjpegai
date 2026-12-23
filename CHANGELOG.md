@@ -23,6 +23,11 @@
 
 ### Added
 
+- Native 10-bit BT.2020 PQ and HLG encoding and decoding carry range, matrix, 4:2:0
+  chroma siting, mastering display and content light levels through RDI. The RGB
+  zencodec adapter accepts matching HDR tags from pixels and job metadata. A native
+  color-context API carries explicit reference white and HLG display conditions
+  alongside the codestream.
 - `Decoder::decode_image` and `Encoder::encode_image` use zenpixels for native packed RGB
   and planar YUV. Decode keeps 10-bit codes in the low bits of `u16`, carries available
   color signaling, and shares its output path with the RGB zencodec adapter. Existing

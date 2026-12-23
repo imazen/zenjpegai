@@ -28,7 +28,7 @@ use zenpixels::{
 use super::reconstruct::Planes;
 use crate::error::{Error, Result};
 use crate::header::{ColourTransform, PictureHeader, RenderingInfo};
-use crate::pixels::{rgb16_lsb_layout, sample_packing, sample_vec};
+use crate::pixels::{hdr_cicp, rgb16_lsb_layout, sample_packing, sample_vec};
 use crate::tensor::Tensor;
 
 // BT.709 (`YuvStd.params_dict['709']`), combined in f64 like the Python source, then narrowed
@@ -430,6 +430,7 @@ pub(crate) fn finish_image(
     hdr: &PictureHeader,
     rendering: &RenderingInfo,
     planes: &Planes,
+    color_context: Option<&ColorSpace>,
 ) -> Result<ImageBuf> {
     let depth = hdr.bit_depth;
     let storage = if depth == 8 {
@@ -439,13 +440,30 @@ pub(crate) fn finish_image(
     };
     let packing = sample_packing(storage, depth)?;
     let cicp = rendering_cicp(rendering);
+    let color = if let Some(external) = color_context {
+        let projected = hdr_cicp(external)?;
+        if depth != 10
+            || !cicp.is_some_and(|wire| {
+                wire.color_primaries == projected.color_primaries
+                    && wire.transfer_characteristics == projected.transfer_characteristics
+                    && wire.full_range == projected.full_range
+            })
+        {
+            return Err(Error::InvalidArgument(
+                "external HDR color conflicts with the codestream",
+            ));
+        }
+        external.clone()
+    } else {
+        output_color(cicp)
+    };
     let hdr_metadata = output_hdr(rendering);
     finish_with(
         parallel,
         hdr,
         planes,
         |rgb| {
-            let format = rgb_output_format(depth, cicp)?;
+            let format = rgb_output_format(depth, color.clone())?;
             let (width, height) = (rgb.width as u32, rgb.height as u32);
             let pixels = if depth == 8 {
                 let samples = quantize_rgb(parallel, rgb, depth, |v| v as u8)?;
@@ -507,7 +525,7 @@ pub(crate) fn finish_image(
             .map_err(|_| Error::InvalidData("invalid planar output geometry"))?;
             if let Some(cicp) = cicp {
                 image = image
-                    .with_color(output_color(Some(cicp)))
+                    .with_color(color.clone())
                     .with_matrix_coefficients(MatrixCoefficients::from_code(
                         cicp.matrix_coefficients,
                     ))
@@ -544,14 +562,13 @@ pub(crate) fn rendering_cicp(rendering: &RenderingInfo) -> Option<Cicp> {
     })
 }
 
-pub(crate) fn rgb_output_format(depth: u8, cicp: Option<Cicp>) -> Result<PixelFormat> {
+pub(crate) fn rgb_output_format(depth: u8, color: ColorSpace) -> Result<PixelFormat> {
     let layout = match depth {
         8 => SampleLayout::RGB8,
         10 => rgb16_lsb_layout(10),
         _ => return Err(Error::InvalidData("bit depth must be 8 or 10")),
     };
-    PixelFormat::new(layout, output_color(cicp))
-        .map_err(|_| Error::InvalidData("invalid RGB output format"))
+    PixelFormat::new(layout, color).map_err(|_| Error::InvalidData("invalid RGB output format"))
 }
 
 pub(crate) fn output_hdr(rendering: &RenderingInfo) -> HdrMetadata {
@@ -578,7 +595,7 @@ fn cicp_range(cicp: Cicp) -> SignalRange {
     }
 }
 
-fn output_color(cicp: Option<Cicp>) -> ColorSpace {
+pub(crate) fn output_color(cicp: Option<Cicp>) -> ColorSpace {
     if let Some(cicp) = cicp
         && let (Some(primaries), Some(transfer)) = (
             Primaries::from_cicp(cicp.color_primaries),
@@ -709,7 +726,7 @@ mod tests {
             }),
             ..RenderingInfo::default()
         };
-        let image = finish_image(false, &header, &rendering, &planes).unwrap();
+        let image = finish_image(false, &header, &rendering, &planes, None).unwrap();
         let planar = image.as_view().primary().into_planar().unwrap();
         assert_eq!(planar.size(), (3, 2));
         assert_eq!(planar.chroma_siting(), ChromaSiting::TopLeft);

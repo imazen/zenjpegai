@@ -63,10 +63,15 @@ against reference-produced data passes. "stub" and "partial" mean what they say.
 | Fuzzing (`fuzz/`, cargo-fuzz + libFuzzer) | (hardening; no upstream source) | three targets on the decoder's untrusted-input surface: `container_headers` (marker scan, `Codestream::parse`, `Headers`/`header::parse` incl. TON/RDI/UDI, region + thread split helpers), `entropy_stage` (`decode_entropy_stage*` on arbitrary bytes against a fixed synthetic zero-weight `ZJM1` model, with a counting `Stop`), `decode_full` (`Decoder::decode_with` under tight `Limits` — max pixels / dimensions / input bytes / memory — and cancellation, on arbitrary bytes and mutated real streams). Synthetic checkpoints exercise the whole pipeline without committing weights. Dictionary `fuzz/zenjpegai.dict` (markers, model magics, ue/se patterns, real header prefixes), seed corpus `fuzz/seeds/` (47.9 KB: smallest reference streams + truncations), stable replay suite `tests/fuzz_regression.rs` walking `fuzz/regression/*` through the same entry points. `just fuzz`; CI job builds the targets on nightly and runs the replay on stable; corpora/artifacts sync to `/mnt/v/fuzzes/zenjpegai/` via `~/work/zen-workspace/fuzz-sync.sh` | first campaign 2026-09-20: `container_headers` 421 s, 18.7 M execs, peak RSS 738 MB, no crash / timeout / OOM / slow unit; `entropy_stage` and `decode_full` run with the same settings — findings in `CHANGELOG.md` |
 
 The native CPU image API borrows zenpixels rows for encoding and writes decoded RGB or
-Y, Cb and Cr directly at source precision. Encoder signaling is limited to the supported
-source layouts and color descriptors listed on `Encoder::encode_image`. The zencodec
-adapter shares the native RGB path. The padded RGB10 and odd-size planar tests in
-`tests/format_roundtrip.rs` compare codestream bytes and output samples with the existing API.
+Y, Cb and Cr directly at source precision. Explicit reference white and HLG display
+rendering need the separate `ColorSpace` returned by `encode_image_with_color_context`.
+The existing RDI writer carries 10-bit BT.2020 PQ or HLG, full or narrow range, the active
+matrix (identity for packed RGB, BT.2020 NCL for HDR YUV), and source 4:2:0 chroma siting.
+MDCV rounds xy to 1/50,000 and luminance to 1/10,000 cd/m². CLLI uses integer cd/m².
+The internal RGB coding transform remains BT.709 decorrelation in the signal domain.
+`tests/hdr_ref.rs` checks independent HDR RDI bytes, exact compressed payload and decoded
+code comparisons against equivalent untagged input, and external color context.
+`tests/format_roundtrip.rs` covers the untagged native paths.
 
 ## Accuracy of the float path (measured, 560x888 test image 00030, upstream b9e573f, torch 1.10.2 CPU)
 
@@ -759,16 +764,18 @@ measured numbers in the status table above when you close an item.
   `peak_memory_bytes_max`) plus a wall-time model from
   `benchmarks/encode_end_to_end_2026-09-18.tsv`. Per-job `with_limits` layers a check in front
   of the shared encoder (strictest of job vs config wins) plus `max_output_bytes` on the
-  stream; `with_stop` drives the same `enough` token as the decode side. Inputs: interleaved
-  RGB8/RGB16 full-range sRGB-or-untagged `PixelSlice`s (the `RDI` written carries no CICP, so
-  other tagging is refused rather than mislabelled), `encode_srgba8` for padding-alpha RGBA8.
+  stream; `with_stop` drives the same `enough` token as the decode side. Interleaved RGB
+  accepts full-range sRGB, untagged codes and 10-bit BT.2020 PQ or HLG.
+  RDI carries CICP, MDCV and CLLI from pixels or the job's
+  `with_unfiltered_metadata`. Overlapping fields must agree. ICC, EXIF and XMP have no
+  carrier, and explicit HDR rendering context requires the native API.
   Row-push, pull and animation encode are rejected via `UnsupportedOperation`. Byte-identity
   gate: `tests/codec_ref.rs` — `encode_matches_the_plain_api_byte_for_byte`,
-  `encode_16bit_matches_the_plain_api`, `rate_matched_encode_matches_the_plain_api` (with the
-  `RateMatch` surfaced as an output extension) and `encode_srgba8_strips_padding_alpha` all
-  compare against `Encoder::encode` / `encode_to_bpp` on a decoded source; limits, stop and
-  estimate paths covered alongside. Still open: forwarding a descriptor's CICP into `RDI`,
-  and `Metadata` is dropped, not embedded (no ICC/EXIF/XMP carrier is declared).
+  `encode_16bit_matches_the_plain_api` and `rate_matched_encode_matches_the_plain_api` (with the
+  `RateMatch` surfaced as an output extension) all
+  compare against `Encoder::encode` / `encode_to_bpp` on a decoded source. They also cover
+  limits, stop and estimates. The HDR adapter test compares pixel- and job-supplied metadata
+  byte for byte and checks the probed and decoded color descriptions.
 - ~~**E10 `num_chs` + the UV beta hyperopt search.**~~ **Done 2026-09-20**:
   `EncodeParams::num_chs` + CLI `--num-chs y,uv` port the reference's
   `-model.CCS_SGMM.tools_common.model_{y,uv}.common_modules.num_chs`: the header signals the
