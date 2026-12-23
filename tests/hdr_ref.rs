@@ -4,7 +4,7 @@
 mod common;
 
 use zenjpegai::container::{Codestream, CodestreamWriter, Marker};
-use zenjpegai::{Decoder, EncodeParams, Encoder, Picture, RgbImage, YuvImage};
+use zenjpegai::{Decoder, EncodeParams, Encoder, Picture, QualityMap, RgbImage, YuvImage};
 use zenpixels::{
     AlphaMode, BitPacking, ChromaSiting, Cicp, ColorSpace, ContentLightLevel, DiffuseWhite,
     HdrMetadata, HlgMode, HlgRendering, ImageView, MasteringDisplay, MatrixCoefficients, PixelBuf,
@@ -226,7 +226,7 @@ fn padded_yuv10_preserves_pq_and_hlg_matrix_range_and_siting() {
         assert!(err.to_string().contains("unsupported matrix"));
 
         let stream = encoder
-            .encode_image(ImageView::from_primary(tagged), params)
+            .encode_image(ImageView::from_primary(tagged.clone()), params)
             .unwrap();
         assert!(stream == replace_rdi(&untagged, &rdi_payload(code, 9, flags)));
         let image = decoder.decode_image(&stream).unwrap();
@@ -253,6 +253,56 @@ fn padded_yuv10_preserves_pq_and_hlg_matrix_range_and_siting() {
             assert_eq!(plane.format().packing(), BitPacking::U10_LSB);
             assert_eq!(&codes(plane.rows()), reference);
         }
+
+        let map =
+            QualityMap::from_roi_rects(&[(1, 1, 2, 2)], h.div_ceil(16), w.div_ceil(16)).unwrap();
+        let (mapped, context, _) = encoder
+            .encode_image_report(
+                ImageView::from_primary(tagged),
+                params,
+                Some(&map),
+                &enough::Unstoppable,
+            )
+            .unwrap();
+        assert!(context.is_none());
+        assert!(
+            decoder
+                .read_headers(&mapped)
+                .unwrap()
+                .picture
+                .quality_map
+                .is_some()
+        );
+        let cap = [Some(8), None];
+        let (image, stats) = decoder
+            .decode_image_stats(&mapped, cap, None, &enough::Unstoppable)
+            .unwrap();
+        let (Picture::Yuv(reference), _) = decoder
+            .decode_picture_stats_progressive(&mapped, cap)
+            .unwrap()
+        else {
+            panic!("expected progressive YUV");
+        };
+        let progressive = image.as_view().primary().into_planar().unwrap();
+        assert_eq!(progressive.color(), output.color());
+        assert_eq!(progressive.origin(), output.origin());
+        assert_eq!(progressive.hdr(), output.hdr());
+        assert_eq!(progressive.effective_range(), output.effective_range());
+        assert_eq!(
+            progressive.matrix_coefficients(),
+            output.matrix_coefficients()
+        );
+        assert_eq!(progressive.chroma_siting(), output.chroma_siting());
+        assert!(!stats.total.is_zero());
+        for (role, samples) in [
+            (PlaneRole::Y, reference.y),
+            (PlaneRole::Cb, reference.u),
+            (PlaneRole::Cr, reference.v),
+        ] {
+            let plane = progressive.plane_by_role(role).unwrap();
+            assert_eq!(plane.format().packing(), BitPacking::U10_LSB);
+            assert_eq!(codes(plane.rows()), samples);
+        }
     }
 }
 
@@ -261,6 +311,7 @@ fn external_hdr_context_restores_reference_white_and_hlg_display_conditions() {
     let models = common::ref_root().join("models");
     let encoder = Encoder::new(&models);
     let decoder = Decoder::new(&models);
+    let progressive_decoder = Decoder::new(&models).max_channels(None, Some(6));
     let stop = &enough::Unstoppable;
     for (raw_transfer, active_transfer) in [
         (Transfer::Pq, Transfer::Pq),
@@ -287,9 +338,14 @@ fn external_hdr_context_restores_reference_white_and_hlg_display_conditions() {
                 .contains("require encode_image_with_color_context")
         );
         let (stream, context) = encoder
-            .encode_image_with_color_context(input, params, stop)
+            .encode_image_with_color_context(input.clone(), params, stop)
             .unwrap();
         assert_eq!(context.as_ref(), Some(&active));
+        let (reported, reported_context, _) = encoder
+            .encode_image_report(input, params, None, stop)
+            .unwrap();
+        assert_eq!(reported, stream);
+        assert_eq!(reported_context, context);
         let raw = decoder.decode_image(&stream).unwrap();
         let restored = decoder
             .decode_image_with_color_context(&stream, context.as_ref(), stop)
@@ -303,6 +359,21 @@ fn external_hdr_context_restores_reference_white_and_hlg_display_conditions() {
         assert_eq!(restored.format().color(), &active);
         assert_eq!(raw.origin(), restored.origin());
         assert!(raw.rows().eq(restored.rows()));
+        let (progressive, stats) = progressive_decoder
+            .decode_image_stats(&stream, [Some(8), None], context.as_ref(), stop)
+            .unwrap();
+        let (Picture::Rgb(expected), _) = decoder
+            .decode_picture_stats_progressive(&stream, [Some(8), Some(6)])
+            .unwrap()
+        else {
+            panic!("expected progressive RGB");
+        };
+        let progressive = progressive.as_view().primary().into_packed().unwrap();
+        assert_eq!(progressive.format(), restored.format());
+        assert_eq!(progressive.origin(), restored.origin());
+        assert_eq!(codes(progressive.rows()), expected.data);
+        assert!(!progressive.rows().eq(restored.rows()));
+        assert!(!stats.total.is_zero());
         let wrong = color(raw_transfer, SignalRange::Narrow);
         let error = decoder
             .decode_image_with_color_context(&stream, Some(&wrong), stop)

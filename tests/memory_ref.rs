@@ -354,3 +354,30 @@ fn budget_shared_by_decoder_and_encoder() {
         )
         .unwrap();
 }
+
+#[test]
+fn native_reports_measure_fresh_encode_and_decode() {
+    let _serial = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let stream = std::fs::read(vector_dir("img30_base_off_bpp050").join("stream.bits")).unwrap();
+    let models = ref_root().join("models");
+    let pool = zenjpegai::nn::fast::pool_limit();
+    zenjpegai::nn::fast::set_pool_limit(0);
+    let results = (|| {
+        let stop = &enough::Unstoppable;
+        let (image, stats) =
+            Decoder::new(&models).decode_image_stats(&stream, [None, None], None, stop)?;
+        let (_, _, report) = Encoder::new(&models).encode_image_report(
+            image.as_view(),
+            EncodeParams::default(),
+            None,
+            stop,
+        )?;
+        Ok::<_, whereat::At<Error>>((stats.memory, report))
+    })();
+    zenjpegai::nn::fast::set_pool_limit(pool);
+    let (decode, encode) = results.unwrap();
+    assert!(decode.tracked_peak_bytes > 0);
+    assert!(encode.tracked_peak_bytes > 0);
+}

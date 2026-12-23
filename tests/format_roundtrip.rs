@@ -133,13 +133,35 @@ fn native_padded_rgb10_encodes_the_same_codes() {
         .unwrap();
     let encoder = Encoder::new(models());
     let params = EncodeParams::default();
-    let expected = encoder.encode(legacy, params).unwrap();
-    let stream = encoder
-        .encode_image(ImageView::from_primary(view), params)
-        .unwrap();
+    let expected = encoder.encode(&legacy, params).unwrap();
+    let image = ImageView::from_primary(view);
+    let stream = encoder.encode_image(image.clone(), params).unwrap();
     assert_eq!(stream, expected);
 
     let decoder = Decoder::new(models());
+    let map =
+        zenjpegai::QualityMap::from_roi_rects(&[(1, 1, 2, 2)], h.div_ceil(16), w.div_ceil(16))
+            .unwrap();
+    let (quality_stream, context, _) = encoder
+        .encode_image_report(image, params, Some(&map), &enough::Unstoppable)
+        .unwrap();
+    assert!(context.is_none());
+    assert_ne!(quality_stream, stream);
+    assert!(
+        decoder
+            .read_headers(&quality_stream)
+            .unwrap()
+            .picture
+            .quality_map
+            .is_some()
+    );
+    assert_eq!(
+        quality_stream,
+        encoder
+            .encode_with_quality_map(&legacy, params, &map)
+            .unwrap()
+    );
+
     let expected = decoder.decode(&expected).unwrap();
     let decoded = decoder.decode_image(&stream).unwrap();
     let pixels = decoded.as_view().primary().into_packed().unwrap();

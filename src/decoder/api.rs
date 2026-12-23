@@ -241,10 +241,40 @@ impl Decoder {
         color_context: Option<&zenpixels::ColorSpace>,
         stop: &dyn enough::Stop,
     ) -> Result<zenpixels::ImageBuf, At<Error>> {
+        self.decode_native(stream, self.max_channels, None, color_context, stop)
+    }
+
+    /// Decode to zenpixels with per-call progressive channel caps, optional HDR color
+    /// context and a timing and tracked-memory report.
+    ///
+    /// The caps are in luma and chroma order. Each `None` keeps the decoder's setting
+    /// from [`Self::max_channels`]. Output uses the same precision, subsampling and
+    /// color rules as [`Self::decode_image_with_color_context`].
+    pub fn decode_image_stats(
+        &self,
+        stream: &[u8],
+        max_channels: [Option<u16>; 2],
+        color_context: Option<&zenpixels::ColorSpace>,
+        stop: &dyn enough::Stop,
+    ) -> Result<(zenpixels::ImageBuf, DecodeStats), At<Error>> {
+        let channels = self.progressive_channels(max_channels);
+        Self::measure_decode(|probe| {
+            self.decode_native(stream, channels, Some(probe), color_context, stop)
+        })
+    }
+
+    fn decode_native(
+        &self,
+        stream: &[u8],
+        max_channels: [Option<u16>; 2],
+        probe: Option<&Probe>,
+        color_context: Option<&zenpixels::ColorSpace>,
+        stop: &dyn enough::Stop,
+    ) -> Result<zenpixels::ImageBuf, At<Error>> {
         self.decode_to(
             stream,
-            self.max_channels,
-            None,
+            max_channels,
+            probe,
             stop,
             |parallel, headers, planes| {
                 finish_image(
@@ -262,17 +292,7 @@ impl Decoder {
     /// (see [`DecodeStats`]). The decode itself is identical either way; the timers add
     /// under a millisecond.
     pub fn decode_picture_stats(&self, stream: &[u8]) -> Result<(Picture, DecodeStats), At<Error>> {
-        let probe = Probe::new();
-        let watch = MemoryWatch::new();
-        let picture = self.decode_inner(
-            stream,
-            self.max_channels,
-            Some(&probe),
-            &enough::Unstoppable,
-        )?;
-        let mut stats = probe.finish();
-        stats.memory = watch.report();
-        Ok((picture, stats))
+        self.decode_picture_stats_progressive(stream, [None, None])
     }
 
     /// [`Decoder::decode_picture_stats`] decoding only the first `max_channels` latent
@@ -286,13 +306,25 @@ impl Decoder {
         stream: &[u8],
         max_channels: [Option<u16>; 2],
     ) -> Result<(Picture, DecodeStats), At<Error>> {
-        let probe = Probe::new();
-        let watch = MemoryWatch::new();
-        let mc = [
+        let channels = self.progressive_channels(max_channels);
+        Self::measure_decode(|probe| {
+            self.decode_inner(stream, channels, Some(probe), &enough::Unstoppable)
+        })
+    }
+
+    fn progressive_channels(&self, max_channels: [Option<u16>; 2]) -> [Option<u16>; 2] {
+        [
             max_channels[0].or(self.max_channels[0]),
             max_channels[1].or(self.max_channels[1]),
-        ];
-        let picture = self.decode_inner(stream, mc, Some(&probe), &enough::Unstoppable)?;
+        ]
+    }
+
+    fn measure_decode<T>(
+        decode: impl FnOnce(&Probe) -> Result<T, At<Error>>,
+    ) -> Result<(T, DecodeStats), At<Error>> {
+        let probe = Probe::new();
+        let watch = MemoryWatch::new();
+        let picture = decode(&probe)?;
         let mut stats = probe.finish();
         stats.memory = watch.report();
         Ok((picture, stats))

@@ -79,6 +79,14 @@ to `Decoder::decode_image_with_color_context`. The raw stream carries the PQ or 
 signal and its static metadata. The external descriptor carries the additional
 rendering context.
 
+Use `Encoder::encode_image_report` to encode a borrowed image with an optional
+`QualityMap` and get the codestream, any external HDR context, and peak tracked
+memory. Build a map with `QualityMap::from_indices` or with `QualityMap::from_roi_rects`
+using rectangles in latent coordinates.
+`Decoder::decode_image_stats` gives you the native image, per-stage times and
+tracked memory. It accepts per-call luma and chroma channel caps for progressive
+decoding and the same optional HDR context.
+
 ```
 cargo build --release --features cli
 ZENJPEGAI_MODELS=path/to/models target/release/zenjpegai decode picture.bits picture.png --time

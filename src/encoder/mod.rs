@@ -574,11 +574,7 @@ impl Encoder {
         params: EncodeParams,
         stop: &dyn enough::Stop,
     ) -> core::result::Result<Vec<u8>, At<Error>> {
-        let signal = Source::image_signal(image).map_err(|e| at!(e))?;
-        let source = Source::Native(&signal);
-        self.encode_inner(&source, params, None, stop, false, None)
-            .map(|(stream, _)| stream)
-            .map_err(|e| at!(e))
+        self.encode_native(image, params, None, stop, None)
     }
 
     /// Encode an image and return any external HDR color context required for rendering.
@@ -593,25 +589,58 @@ impl Encoder {
         params: EncodeParams,
         stop: &dyn enough::Stop,
     ) -> core::result::Result<(Vec<u8>, Option<ColorSpace>), At<Error>> {
-        let signal = Source::image_signal(image).map_err(|e| at!(e))?;
         let mut context = None;
-        let (stream, _) = self
-            .encode_inner(
-                &Source::Native(&signal),
-                params,
-                None,
-                stop,
-                false,
-                Some(&mut context),
-            )
-            .map_err(|e| at!(e))?;
+        let stream = self.encode_native(image, params, None, stop, Some(&mut context))?;
         Ok((stream, context))
+    }
+
+    /// Encode a borrowed image with an optional spatial quality map and report tracked memory.
+    ///
+    /// The map has one quality index per `ceil(width / 16)` by `ceil(height / 16)`
+    /// latent position, shared by both components. Use [`QualityMap::from_indices`]
+    /// for explicit indices or [`QualityMap::from_roi_rects`] for rectangles in latent coordinates.
+    ///
+    /// Returns the codestream, optional external HDR color context as described by
+    /// [`Self::encode_image_with_color_context`], and a tracked-heap report. The report
+    /// covers the process when calls overlap, as in [`Self::encode_report`].
+    pub fn encode_image_report(
+        &self,
+        image: ImageView<'_>,
+        params: EncodeParams,
+        quality_map: Option<&QualityMap>,
+        stop: &dyn enough::Stop,
+    ) -> core::result::Result<(Vec<u8>, Option<ColorSpace>, crate::MemoryReport), At<Error>> {
+        let watch = crate::mem::MemoryWatch::new();
+        let mut context = None;
+        let stream = self.encode_native(image, params, quality_map, stop, Some(&mut context))?;
+        Ok((stream, context, watch.report()))
+    }
+
+    fn encode_native(
+        &self,
+        image: ImageView<'_>,
+        params: EncodeParams,
+        quality_map: Option<&QualityMap>,
+        stop: &dyn enough::Stop,
+        color_context: Option<&mut Option<ColorSpace>>,
+    ) -> core::result::Result<Vec<u8>, At<Error>> {
+        let signal = Source::image_signal(image).map_err(|e| at!(e))?;
+        self.encode_inner(
+            &Source::Native(&signal),
+            params,
+            quality_map,
+            stop,
+            false,
+            color_context,
+        )
+        .map(|(stream, _)| stream)
+        .map_err(|e| at!(e))
     }
 
     /// [`Encoder::encode`] with a quality map: one `qp` in `-8..=8` per *latent* position
     /// (`ceil(height / 16) x ceil(width / 16)`), shared by both components. A positive `qp`
-    /// spends more bits there. [`crate::tools::qualmap::QualityMap::from_roi_mask`] builds one
-    /// from a region-of-interest mask the way the reference's `qp_map_type = 3` does.
+    /// spends more bits there. [`QualityMap::from_indices`] and [`QualityMap::from_roi_rects`]
+    /// build maps from explicit indices or rectangles in latent coordinates.
     pub fn encode_with_quality_map(
         &self,
         src: impl Into<SourceImage>,

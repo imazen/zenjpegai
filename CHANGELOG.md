@@ -23,6 +23,10 @@
 
 ### Added
 
+- `Encoder::encode_image_report` accepts a native image with an optional `QualityMap`
+  and reports tracked memory and any external HDR context. `Decoder::decode_image_stats`
+  returns a native image with timing and memory measurements and per-call progressive
+  channel caps.
 - Native 10-bit BT.2020 PQ and HLG encoding and decoding carry range, matrix, 4:2:0
   chroma siting, mastering display and content light levels through RDI. The RGB
   zencodec adapter accepts matching HDR tags from pixels and job metadata. A native
