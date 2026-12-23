@@ -96,7 +96,7 @@ use zenpixels::{
 };
 
 use crate::decoder::Headers;
-use crate::decoder::output::{output_hdr, rendering_cicp, rgb_output_format};
+use crate::decoder::output::{output_color, output_hdr, rendering_cicp, rgb_output_format};
 use crate::error::Error;
 use crate::header::{ColourTransform, OperatingPoint};
 use crate::model::ModelSource;
@@ -600,7 +600,10 @@ fn rgb_output_info(headers: &Headers) -> Result<OutputInfo, At<CodecError>> {
         }
         ColourTransform::Bt709 => {}
     }
-    let format = rgb_output_format(hdr.bit_depth, rendering_cicp(&headers.rendering))?;
+    let format = rgb_output_format(
+        hdr.bit_depth,
+        output_color(rendering_cicp(&headers.rendering)),
+    )?;
     let (width, height) = hdr.display_size();
     Ok(OutputInfo::full_decode(width, height, format))
 }
@@ -1008,7 +1011,7 @@ fn apply_encode_metadata<'a>(
         }
         let active = pixels.format().color();
         if matches!(active, ColorSpace::Untagged { .. }) {
-            let color = crate::decoder::output::output_color(Some(cicp));
+            let color = output_color(Some(cicp));
             if color.project_cicp() != Ok(cicp) {
                 return Err(Error::InvalidArgument("unsupported packed RGB CICP metadata").into());
             }

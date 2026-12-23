@@ -463,8 +463,7 @@ pub(crate) fn finish_image(
         hdr,
         planes,
         |rgb| {
-            let format = PixelFormat::new(rgb_output_layout(depth)?, color.clone())
-                .map_err(|_| Error::InvalidData("invalid RGB output format"))?;
+            let format = rgb_output_format(depth, color.clone())?;
             let (width, height) = (rgb.width as u32, rgb.height as u32);
             let pixels = if depth == 8 {
                 let samples = quantize_rgb(parallel, rgb, depth, |v| v as u8)?;
@@ -563,18 +562,15 @@ pub(crate) fn rendering_cicp(rendering: &RenderingInfo) -> Option<Cicp> {
     })
 }
 
-pub(crate) fn rgb_output_format(depth: u8, cicp: Option<Cicp>) -> Result<PixelFormat> {
-    PixelFormat::new(rgb_output_layout(depth)?, output_color(cicp))
-        .map_err(|_| Error::InvalidData("invalid RGB output format"))
+pub(crate) fn rgb_output_format(depth: u8, color: ColorSpace) -> Result<PixelFormat> {
+    let layout = match depth {
+        8 => SampleLayout::RGB8,
+        10 => rgb16_lsb_layout(10),
+        _ => return Err(Error::InvalidData("bit depth must be 8 or 10")),
+    };
+    PixelFormat::new(layout, color).map_err(|_| Error::InvalidData("invalid RGB output format"))
 }
 
-fn rgb_output_layout(depth: u8) -> Result<SampleLayout> {
-    match depth {
-        8 => Ok(SampleLayout::RGB8),
-        10 => Ok(rgb16_lsb_layout(10)),
-        _ => Err(Error::InvalidData("bit depth must be 8 or 10")),
-    }
-}
 pub(crate) fn output_hdr(rendering: &RenderingInfo) -> HdrMetadata {
     let light = rendering.clli.map(|c| {
         ContentLightLevel::new(c.max_content_light_level, c.max_frame_average_light_level)
