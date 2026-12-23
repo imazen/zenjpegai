@@ -98,13 +98,18 @@ fn main() {
                 b: get("out.c "),
             };
             let theirs = quantize(&refp, 8).unwrap();
-            let differ = ours
-                .data
-                .iter()
-                .zip(&theirs.data)
+            let actual = ours.as_view();
+            let expected = theirs.as_view();
+            let differ = actual
+                .rows()
+                .flatten()
+                .zip(expected.rows().flatten())
                 .filter(|(a, b)| a != b)
                 .count();
-            println!("8-bit samples differing: {differ} of {}", ours.data.len());
+            println!(
+                "8-bit samples differing: {differ} of {}",
+                actual.row_bytes() * actual.height() as usize
+            );
         }
     }
 }

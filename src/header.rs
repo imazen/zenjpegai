@@ -385,8 +385,8 @@ impl PictureHeader {
         if self.diff_display_width > 63 || self.diff_display_height > 63 {
             return Err(Error::InvalidArgument("diff_display_* must be below 64"));
         }
-        // The reference encoder codes any `supported_image_data_bits` (a 16-bit PNG source
-        // produces idc 4); the reference *decoder* accepts only the first two.
+        // Preserve all reference wire depth codes for the latent encoder. The reference
+        // decoder and the paired image API support the first two.
         let bit_depth_idc =
             BIT_DEPTHS
                 .iter()

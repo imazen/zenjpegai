@@ -9,20 +9,22 @@
 //! its tensor dumps.
 //!
 //! Sources: interleaved RGB (`colour_transform_idx` 1, BT.709) and planar YUV
-//! (`colour_transform_idx` 0), 4:4:4 / 4:2:2 / 4:2:0, any bit depth the header can signal.
+//! (`colour_transform_idx` 0), 4:4:4 / 4:2:2 / 4:2:0, with 8- or 10-bit samples.
 //! Coded subsampling defaults to the source's and can be raised per axis (the reference's
 //! `-c_ver_value` / `-c_hor_value`); a 4:2:2 source coded 4:2:0 is `NotImplementedError`
 //! upstream and an [`Error::Unsupported`] here.
 
 use alloc::vec::Vec;
 
-use zenpixels::{ColorSpace, ImageSignalView, ImageView, Orientation, PlaneRole};
+use zenpixels::{
+    ColorSpace, ImageSignalView, ImageView, Orientation, PlanarBuf, PlaneBuf, PlaneFormat,
+    PlaneRole, SampleType,
+};
 
-use crate::decoder::output::{RgbImage, YuvImage};
 use crate::error::{Error, Result};
 use crate::header::{ColourTransform, RenderingInfo};
 use crate::nn::resize_bilinear;
-use crate::pixels::{code_depth, codes, sample_vec};
+use crate::pixels::{code_depth, codes, sample_packing, sample_vec};
 use crate::tensor::Tensor;
 
 /// BT.709 luma weights and the two chroma denominators (`colorspace.py`).
@@ -44,41 +46,23 @@ pub struct AnalysisInput {
     pub chroma: Tensor<f32>,
 }
 
-/// A picture the encoder can take (`Image` on the input side of `coding_engine.py::compress`).
-#[derive(Clone, Debug)]
-pub enum SourceImage {
-    /// Interleaved RGB; coded as `colour_transform_idx` 1 (BT.709), `s_ver = s_hor = 1`.
-    Rgb(RgbImage),
-    /// Planar YUV in the source's subsampling; coded as `colour_transform_idx` 0.
-    Yuv(YuvImage),
-}
-
-/// Borrow the input for a complete encode, including rate trials and post-filter searches.
-pub(crate) enum Source<'a> {
-    Legacy(&'a SourceImage),
-    Native(&'a ImageSignalView<'a>),
-}
+/// The validated primary signal borrowed throughout an encode.
+pub(crate) struct Source<'a>(ImageSignalView<'a>);
 
 impl<'a> Source<'a> {
-    pub(crate) fn image_signal(image: ImageView<'a>) -> Result<ImageSignalView<'a>> {
+    pub(crate) fn new(image: ImageView<'a>) -> Result<Self> {
         if image.group_count() != 0 || image.orientation() != Orientation::Identity {
             return Err(Error::Unsupported("image groups or pending orientation"));
         }
-        Ok(image.primary())
+        Ok(Self(image.primary()))
     }
 
     pub(crate) fn width(&self) -> usize {
-        match self {
-            Self::Legacy(src) => src.width(),
-            Self::Native(signal) => signal.width() as usize,
-        }
+        self.0.width() as usize
     }
 
     pub(crate) fn height(&self) -> usize {
-        match self {
-            Self::Legacy(src) => src.height(),
-            Self::Native(signal) => signal.height() as usize,
-        }
+        self.0.height() as usize
     }
 
     pub(crate) fn describe(
@@ -87,14 +71,13 @@ impl<'a> Source<'a> {
         c_hor: Option<u8>,
         color_context: Option<&mut Option<ColorSpace>>,
     ) -> Result<(SourceMeta, RenderingInfo)> {
-        match self {
-            Self::Legacy(src) => Ok((src.meta(c_ver, c_hor)?, RenderingInfo::default())),
-            Self::Native(ImageSignalView::Packed(pixels)) => {
+        match &self.0 {
+            ImageSignalView::Packed(pixels) => {
                 let (depth, rendering) = super::rendering::rgb_rendering(pixels, color_context)?;
                 let meta = SourceMeta::resolve(1, 1, depth, ColourTransform::Bt709, c_ver, c_hor)?;
                 Ok((meta, rendering))
             }
-            Self::Native(ImageSignalView::Planar(planar)) => {
+            ImageSignalView::Planar(planar) => {
                 let planes = yuv_planes(planar)?;
                 let [y, cb, cr] = planes.map(|plane| plane.format());
                 let depth = code_depth(y.sample(), y.packing())?;
@@ -209,169 +192,89 @@ impl SourceMeta {
     }
 }
 
-impl SourceImage {
-    /// Luma width in samples.
-    pub fn width(&self) -> usize {
-        match self {
-            Self::Rgb(i) => i.width,
-            Self::Yuv(i) => i.width,
-        }
+/// Read one planar YUV picture using the dimensions, precision and sampling in its filename.
+/// The basename carries `WxH`, optionally `Nbit` and `444`, `422` or `420`. The default
+/// is 8-bit 4:2:0. Wide samples are little-endian, with the signal in their low bits.
+pub fn read_yuv(filename: &str, data: &[u8]) -> Result<PlanarBuf> {
+    let name = filename.rsplit(['/', '\\']).next().unwrap_or(filename);
+    let (w, h) = find_dims(name).ok_or(Error::InvalidArgument(
+        "yuv input: no <width>x<height> in the file name",
+    ))?;
+    let width = u32::try_from(w).map_err(|_| Error::InvalidArgument("yuv width overflow"))?;
+    let height = u32::try_from(h).map_err(|_| Error::InvalidArgument("yuv height overflow"))?;
+    if width == 0 || height == 0 {
+        return Err(Error::InvalidArgument("empty YUV picture"));
     }
-
-    /// Luma height in samples.
-    pub fn height(&self) -> usize {
-        match self {
-            Self::Rgb(i) => i.height,
-            Self::Yuv(i) => i.height,
-        }
+    let depth = find_bits(name).unwrap_or(8);
+    if !(1..=16).contains(&depth) {
+        return Err(Error::InvalidArgument(
+            "yuv input: bit depth outside 1..=16",
+        ));
     }
-
-    /// Bits per sample of the source.
-    pub fn bit_depth(&self) -> u8 {
-        match self {
-            Self::Rgb(i) => i.bit_depth,
-            Self::Yuv(i) => i.bit_depth,
-        }
-    }
-
-    /// The source's chroma subsampling `(s_ver, s_hor)`, derived from the chroma plane size.
-    pub fn subsampling(&self) -> Result<(u8, u8)> {
-        match self {
-            Self::Rgb(_) => Ok((1, 1)),
-            Self::Yuv(i) => {
-                let (w, h, cw, ch) = (i.width, i.height, i.chroma_width, i.chroma_height);
-                if (cw, ch) == (w, h) {
-                    Ok((1, 1))
-                } else if (cw, ch) == (w.div_ceil(2), h) {
-                    Ok((1, 2))
-                } else if (cw, ch) == (w.div_ceil(2), h.div_ceil(2)) {
-                    Ok((2, 2))
-                } else {
-                    Err(Error::InvalidArgument(
-                        "chroma plane size matches no 4:4:4 / 4:2:2 / 4:2:0 source format",
-                    ))
-                }
-            }
-        }
-    }
-
-    /// [`SourceMeta`] for this source with the `c_ver` / `c_hor` overrides applied.
-    pub fn meta(&self, c_ver: Option<u8>, c_hor: Option<u8>) -> Result<SourceMeta> {
-        let (s_ver, s_hor) = self.subsampling()?;
-        SourceMeta::resolve(
-            s_ver,
-            s_hor,
-            self.bit_depth(),
-            match self {
-                Self::Rgb(_) => ColourTransform::Bt709,
-                Self::Yuv(_) => ColourTransform::None,
-            },
-            c_ver,
-            c_hor,
-        )
-    }
-
-    /// `Image.read_yuv` / `extract_info`: a planar YUV file whose name carries the picture
-    /// size, bit depth and chroma format — `WxH`, `Nbit` and `444` / `420` / `422`, in the
-    /// basename (defaults 8 bit, 4:2:0, like `read_file`'s). Samples are 1 byte at 8 bit,
-    /// little-endian `u16` above, planes in Y-U-V order.
-    pub fn read_yuv(filename: &str, data: &[u8]) -> Result<Self> {
-        // `os.path.basename`: the name after the last separator (the metadata is matched in
-        // the file name only, never in directory names).
-        let name = filename.rsplit(['/', '\\']).next().unwrap_or(filename);
-        // `re.search(r"(\d+)x(\d+)")` / `r"(\d+)bit"` on the basename.
-        let (w, h) = find_dims(name).ok_or(Error::InvalidArgument(
-            "yuv input: no <width>x<height> in the file name",
-        ))?;
-        let bit_depth = find_bits(name).unwrap_or(8);
-        if bit_depth == 0 || bit_depth > 16 {
-            return Err(Error::InvalidArgument(
-                "yuv input: bit depth outside 1..=16",
-            ));
-        }
-        let bit_depth = bit_depth as u8;
-        // `extract_info`'s order: 444, 420, 422, sRGB; `read_file` defaults to 4:2:0.
-        let (cw, ch) = if name.contains("444") {
-            (w, h)
-        } else if name.contains("420") {
-            (w.div_ceil(2), h.div_ceil(2))
-        } else if name.contains("422") {
-            (w.div_ceil(2), h)
-        } else if name.contains("sRGB") {
-            return Err(Error::InvalidArgument(
-                "yuv input: chroma format in the file name is not 444, 420 or 422",
-            ));
-        } else {
-            (w.div_ceil(2), h.div_ceil(2))
-        };
-        let planes = w * h + 2 * cw * ch;
-        let bytes_per = if bit_depth > 8 { 2 } else { 1 };
-        if data.len() < planes * bytes_per {
-            return Err(Error::InvalidArgument(
+    let (horizontal, vertical) = if name.contains("444") {
+        (1, 1)
+    } else if name.contains("420") {
+        (2, 2)
+    } else if name.contains("422") {
+        (2, 1)
+    } else if name.contains("sRGB") {
+        return Err(Error::InvalidArgument(
+            "yuv input: unsupported chroma format",
+        ));
+    } else {
+        (2, 2)
+    };
+    let storage = if depth <= 8 {
+        SampleType::U8
+    } else {
+        SampleType::U16
+    };
+    let packing = sample_packing(storage, depth as u8)?;
+    let mut remaining = data;
+    let mut plane = |role, horizontal: u8, vertical: u8| {
+        let pw = width.div_ceil(u32::from(horizontal));
+        let ph = height.div_ceil(u32::from(vertical));
+        let count = (pw as usize)
+            .checked_mul(ph as usize)
+            .ok_or(Error::InvalidArgument("yuv plane size overflow"))?;
+        let len = count
+            .checked_mul(usize::from(storage.bits()) / 8)
+            .ok_or(Error::InvalidArgument("yuv plane size overflow"))?;
+        let (bytes, rest) = remaining
+            .split_at_checked(len)
+            .ok_or(Error::InvalidArgument(
                 "yuv input: file shorter than the planes",
-            ));
-        }
-        let mut pos = 0usize;
-        let mut plane = |n: usize| -> Vec<u16> {
-            let b = &data[pos..pos + n * bytes_per];
-            pos += n * bytes_per;
-            if bytes_per == 1 {
-                b.iter().map(|&v| u16::from(v)).collect()
-            } else {
-                b.as_chunks::<2>()
+            ))?;
+        remaining = rest;
+        let format = PlaneFormat::new(role, storage)
+            .with_subsampling(horizontal, vertical)
+            .try_with_packing(packing)
+            .map_err(|_| Error::InvalidArgument("invalid YUV packing"))?;
+        let out = if storage == SampleType::U8 {
+            let mut samples = sample_vec(count)?;
+            samples.extend_from_slice(bytes);
+            PlaneBuf::from_samples(samples, pw, ph, format)
+        } else {
+            let mut samples = sample_vec(count)?;
+            samples.extend(
+                bytes
+                    .as_chunks::<2>()
                     .0
                     .iter()
-                    .map(|c| u16::from_le_bytes(*c))
-                    .collect()
-            }
+                    .copied()
+                    .map(u16::from_le_bytes),
+            );
+            PlaneBuf::from_samples(samples, pw, ph, format)
         };
-        let y = plane(w * h);
-        let u = plane(cw * ch);
-        let v = plane(cw * ch);
-        Ok(Self::Yuv(YuvImage {
-            width: w,
-            height: h,
-            chroma_width: cw,
-            chroma_height: ch,
-            bit_depth,
-            y,
-            u,
-            v,
-        }))
-    }
+        out.map_err(|_| Error::InvalidArgument("invalid YUV plane"))
+    };
+    let y = plane(PlaneRole::Y, 1, 1)?;
+    let cb = plane(PlaneRole::Cb, horizontal, vertical)?;
+    let cr = plane(PlaneRole::Cr, horizontal, vertical)?;
+    PlanarBuf::new(width, height, alloc::vec![y, cb, cr])
+        .map_err(|_| Error::InvalidArgument("invalid YUV geometry"))
 }
 
-impl From<RgbImage> for SourceImage {
-    fn from(rgb: RgbImage) -> Self {
-        Self::Rgb(rgb)
-    }
-}
-
-impl From<&RgbImage> for SourceImage {
-    fn from(rgb: &RgbImage) -> Self {
-        Self::Rgb(rgb.clone())
-    }
-}
-
-impl From<YuvImage> for SourceImage {
-    fn from(yuv: YuvImage) -> Self {
-        Self::Yuv(yuv)
-    }
-}
-
-impl From<&YuvImage> for SourceImage {
-    fn from(yuv: &YuvImage) -> Self {
-        Self::Yuv(yuv.clone())
-    }
-}
-
-impl From<&SourceImage> for SourceImage {
-    fn from(src: &SourceImage) -> Self {
-        src.clone()
-    }
-}
-
-/// The first `<digits>x<digits>` of `name` (`extract_info`'s `(?P<w>\d+)x(?P<h>\d+)`).
 fn find_dims(name: &str) -> Option<(usize, usize)> {
     let b = name.as_bytes();
     for i in 0..b.len() {
@@ -511,31 +414,8 @@ pub(crate) fn source_planes_01(src: &Source<'_>, meta: &SourceMeta) -> Result<So
     }
     let mask = ((1u32 << meta.bit_depth) - 1) as u16;
     let max = f32::from(mask);
-    match src {
-        Source::Legacy(SourceImage::Rgb(rgb)) => {
-            if len.checked_mul(3) != Some(rgb.data.len()) {
-                return Err(Error::InvalidArgument("RGB buffer size does not match"));
-            }
-            rgb_planes(rgb.data.as_chunks::<3>().0.iter().copied(), len, w, h, max)
-        }
-        Source::Legacy(SourceImage::Yuv(yuv)) => {
-            let (cw, ch) = (yuv.chroma_width, yuv.chroma_height);
-            let clen = cw
-                .checked_mul(ch)
-                .ok_or(Error::InvalidArgument("chroma size overflow"))?;
-            if yuv.y.len() != len || yuv.u.len() != clen || yuv.v.len() != clen {
-                return Err(Error::InvalidArgument("YUV plane size does not match"));
-            }
-            let scale = |p: &[u16]| scaled_plane(p.iter().copied(), p.len(), max);
-            Ok(SourcePlanes {
-                luma: scale(&yuv.y)?,
-                u: scale(&yuv.u)?,
-                v: scale(&yuv.v)?,
-                chroma_height: ch,
-                chroma_width: cw,
-            })
-        }
-        Source::Native(ImageSignalView::Packed(rgb)) => {
+    match &src.0 {
+        ImageSignalView::Packed(rgb) => {
             let storage = rgb.format().layout().sample();
             rgb_planes(
                 rgb.rows()
@@ -546,7 +426,7 @@ pub(crate) fn source_planes_01(src: &Source<'_>, meta: &SourceMeta) -> Result<So
                 max,
             )
         }
-        Source::Native(ImageSignalView::Planar(planar)) => {
+        ImageSignalView::Planar(planar) => {
             let [y, cb, cr] = yuv_planes(planar)?;
             let (cw, ch) = (cb.width() as usize, cb.height() as usize);
             let clen = cw
@@ -605,14 +485,20 @@ fn rgb_planes(
 }
 
 /// RGB (4:4:4) or planar YUV (4:4:4 / 4:2:2 / 4:2:0) → the analysis transforms' inputs, with
-/// the chroma at the coded subsampling `meta` was resolved with ([`SourceImage::meta`]).
+/// the chroma at the requested coded subsampling. Returns the metadata for coding the latents.
 ///
 /// The 12-plane chroma tensor is `ccs_sgmm_tool.py::compress`'s: channels 0..4 are the luma's
 /// four pixel-unshuffle phases (its "support information"); 4..12 are the coded chroma —
 /// four U phases then four V phases at 4:4:4, U and V each repeated four times at 4:2:0, and
 /// each chroma row phase repeated twice at 4:2:2.
-pub fn preprocess(src: &SourceImage, meta: &SourceMeta) -> Result<AnalysisInput> {
-    preprocess_source(&Source::Legacy(src), meta)
+pub fn preprocess(
+    image: ImageView<'_>,
+    c_ver: Option<u8>,
+    c_hor: Option<u8>,
+) -> Result<(AnalysisInput, SourceMeta, RenderingInfo)> {
+    let src = Source::new(image)?;
+    let (meta, rendering) = src.describe(c_ver, c_hor, None)?;
+    Ok((preprocess_source(&src, &meta)?, meta, rendering))
 }
 
 pub(crate) fn preprocess_source(src: &Source<'_>, meta: &SourceMeta) -> Result<AnalysisInput> {
@@ -687,12 +573,4 @@ pub(crate) fn preprocess_source(src: &Source<'_>, meta: &SourceMeta) -> Result<A
         }
     }
     Ok(AnalysisInput { luma, chroma })
-}
-
-/// RGB (8 bit, 4:4:4, BT.709) → the analysis transforms' inputs, coded at full chroma
-/// resolution (`s_ver = s_hor = c_ver = c_hor = 1`).
-pub fn preprocess_rgb(rgb: &RgbImage) -> Result<AnalysisInput> {
-    let src = SourceImage::from(rgb);
-    let meta = src.meta(None, None)?;
-    preprocess(&src, &meta)
 }

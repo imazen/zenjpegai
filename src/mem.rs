@@ -14,7 +14,7 @@
 //! it sees their traffic too — it measures the process, not the thread), and
 //! `Decoder::memory_report` / `Encoder::memory_report` the cumulative high-water mark.
 //!
-//! Buffers handed to the caller — the decoded `RgbImage`/`YuvImage`, the encoded stream — are
+//! Buffers handed to the caller — the decoded zenpixels image, the encoded stream — are
 //! counted while the codec holds them and leave the accounting at hand-off.
 
 use alloc::vec::Vec;
@@ -180,7 +180,7 @@ pub struct MemoryReport {
 ///
 /// ```ignore
 /// let watch = MemoryWatch::new();
-/// let image = decoder.decode(&stream)?;
+/// let image = decoder.decode_image(&stream)?;
 /// let report = watch.report();
 /// ```
 #[cfg(feature = "std")]

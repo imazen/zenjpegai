@@ -12,9 +12,11 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+use zenjpegai::header::RenderingInfo;
+use zenjpegai::zenpixels::ImageView;
+
 use zenjpegai::encoder::{
-    EncodeParams, Encoder, HYPER_DOWNSCALE, LATENT_DOWNSCALE, SourceImage, analysis_tiles_with,
-    preprocess,
+    EncodeParams, Encoder, HYPER_DOWNSCALE, LATENT_DOWNSCALE, analysis_tiles_with, preprocess,
 };
 use zenjpegai::header::{LATENT_CHANNELS, OperatingPoint};
 use zenjpegai::model::ModelSource;
@@ -168,30 +170,23 @@ impl GpuEncoder {
         Ok(data)
     }
 
-    /// Whole-picture encode: the source (`RgbImage`, `YuvImage`, `Picture`)
-    /// is preprocessed to the analysis inputs (colour transform + chroma
-    /// split at half resolution), the transforms run on the GPU and the
-    /// latents are coded by the CPU `encode_latents`. Mirrors
-    /// `Encoder::encode`; GPU analysis is approximate: valid but not
-    /// bit-identical to `Encoder::encode`.
-    pub fn encode(&self, src: impl Into<SourceImage>, params: EncodeParams) -> Result<Vec<u8>> {
-        let src = src.into();
-        let meta = src
-            .meta(params.c_ver, params.c_hor)
-            .map_err(GpuError::Codec)?;
-        let input = preprocess(&src, &meta).map_err(GpuError::Codec)?;
+    /// Encode packed RGB or planar YUV from a zenpixels view. GPU analysis is approximate.
+    pub fn encode_image(&self, image: ImageView<'_>, params: EncodeParams) -> Result<Vec<u8>> {
+        let (input, meta, rendering) =
+            preprocess(image, params.c_ver, params.c_hor).map_err(GpuError::Codec)?;
         self.encode_impl(
             &input.luma,
             &input.chroma,
             params.model_id as usize,
             params,
             &meta,
+            &rendering,
         )
     }
 
     /// Whole-picture encode from pre-made analysis inputs: `luma`
     /// `[1, h, w]`, `chroma` `[12, h/2, w/2]`, both in `[0, 255]` — the
-    /// `AnalysisInput` `preprocess` produces. Lower-level than `encode`.
+    /// `AnalysisInput` `preprocess` produces. Lower-level than `encode_image`.
     /// Errors on a picture the encoder would split into more than one
     /// analysis tile — the reference analysis is *tiled* there, and a
     /// whole-picture GPU pass would diverge, not just approximate.
@@ -212,12 +207,16 @@ impl GpuEncoder {
             params.c_hor,
         )
         .map_err(GpuError::Codec)?;
-        self.encode_impl(luma, chroma, model_id, params, &meta)
+        self.encode_impl(
+            luma,
+            chroma,
+            model_id,
+            params,
+            &meta,
+            &RenderingInfo::default(),
+        )
     }
 
-    /// The shared whole-picture / tiled encode behind `encode` and `encode_input`, with the
-    /// source's real `meta` so non-BT.709 inputs (`SourceImage::Yuv`) keep `colour_transform_idx`
-    /// and `s_ver`/`s_hor` in the stream header.
     fn encode_impl(
         &self,
         luma: &Tensor<f32>,
@@ -225,6 +224,7 @@ impl GpuEncoder {
         model_id: usize,
         params: EncodeParams,
         meta: &zenjpegai::encoder::SourceMeta,
+        rendering: &RenderingInfo,
     ) -> Result<Vec<u8>> {
         for ccs in 0..2 {
             let (w, h) = if ccs == 0 {
@@ -237,7 +237,7 @@ impl GpuEncoder {
                 .len()
                 != 1
             {
-                return self.encode_tiled(luma, chroma, model_id, params, meta);
+                return self.encode_tiled(luma, chroma, model_id, params, meta, rendering);
             }
         }
         let analysis = self.analysis(model_id, params.op)?;
@@ -275,7 +275,7 @@ impl GpuEncoder {
         let uv = Tensor::from_vec(uvl.c, uvl.h, uvl.w, ud)
             .map_err(|e| GpuError::Shape(e.to_string()))?;
         self.cpu
-            .encode_latents_with([&y, &uv], None, w, h, meta, params, None)
+            .encode_latents_with([&y, &uv], None, w, h, meta, rendering, params, None)
             .map(|(stream, _)| stream)
             .map_err(|e| GpuError::Codec(e.error().clone()))
     }
@@ -292,6 +292,7 @@ impl GpuEncoder {
         model_id: usize,
         params: EncodeParams,
         meta: &zenjpegai::encoder::SourceMeta,
+        rendering: &RenderingInfo,
     ) -> Result<Vec<u8>> {
         let hyper = self.hyper(model_id, params.op)?;
         let mut parts: [Option<(Tensor<f32>, Tensor<i8>)>; 2] = [None, None];
@@ -355,6 +356,7 @@ impl GpuEncoder {
                 luma.w,
                 luma.h,
                 meta,
+                rendering,
                 params,
                 None,
             )

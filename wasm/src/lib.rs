@@ -17,11 +17,13 @@ use std::sync::{Arc, OnceLock, RwLock};
 
 use wasm_bindgen::prelude::*;
 use zenjpegai::Decoder;
-use zenjpegai::RgbImage;
 use zenjpegai::header::OperatingPoint;
 use zenjpegai::model::{self, ModelSource};
 use zenjpegai::nn::fast::{Engine, Tier};
 use zenjpegai::weights::packed::PackedBundle;
+use zenjpegai::zenpixels::{
+    ColorSpace, ImageSignalView, ImageView, PixelFormat, PixelView, SampleLayout, SampleType,
+};
 
 #[cfg(feature = "gpu")]
 mod gpu;
@@ -206,18 +208,22 @@ pub fn info(stream: &[u8]) -> Result<js_sys::Object, JsError> {
     Ok(out)
 }
 
-/// Interleaved `RgbImage` at any bit depth as RGBA bytes for `ImageData` (alpha 255).
-fn rgb_to_rgba(img: &RgbImage) -> Vec<u8> {
-    let shift = img.bit_depth.saturating_sub(8) as u32;
-    let mut rgba = vec![255u8; img.width * img.height * 4];
-    for (dst, src) in rgba
-        .as_chunks_mut::<4>()
-        .0
-        .iter_mut()
-        .zip(img.data.as_chunks::<3>().0)
-    {
-        for c in 0..3 {
-            dst[c] = (src[c] >> shift).min(255) as u8;
+/// Convert a packed JPEG AI output to RGBA bytes for browser ImageData.
+fn rgb_to_rgba(img: PixelView<'_>) -> Vec<u8> {
+    let shift = img.format().layout().effective_bits().saturating_sub(8);
+    let mut rgba = vec![255u8; img.width() as usize * img.height() as usize * 4];
+    let mut pixels = rgba.as_chunks_mut::<4>().0.iter_mut();
+    for row in img.rows() {
+        if img.format().layout().sample() == SampleType::U8 {
+            for (dst, src) in pixels.by_ref().zip(row.as_chunks::<3>().0) {
+                dst[..3].copy_from_slice(src);
+            }
+        } else {
+            for (dst, src) in pixels.by_ref().zip(row.as_chunks::<6>().0) {
+                for (out, code) in dst[..3].iter_mut().zip(src.as_chunks::<2>().0) {
+                    *out = (u16::from_ne_bytes(*code) >> shift).min(255) as u8;
+                }
+            }
         }
     }
     rgba
@@ -273,18 +279,22 @@ fn decode_cpu_opts(
     stream: &[u8],
     max_channels: Option<[Option<u16>; 2]>,
 ) -> Result<js_sys::Object, JsError> {
-    let (picture, stats) = match max_channels {
-        Some(mc) => state().decoder.decode_picture_stats_progressive(stream, mc),
-        None => state().decoder.decode_picture_stats(stream),
-    }
-    .map_err(js_err)?;
-    let zenjpegai::Picture::Rgb(img) = picture else {
+    let (picture, stats) = state()
+        .decoder
+        .decode_image_stats(
+            stream,
+            max_channels.unwrap_or([None; 2]),
+            None,
+            &enough::Unstoppable,
+        )
+        .map_err(js_err)?;
+    let ImageSignalView::Packed(img) = picture.as_view().primary() else {
         return Err(JsError::new("the stream decodes to YUV planes, not RGB"));
     };
     let out = js_sys::Object::new();
-    set(&out, "width", img.width as u32);
-    set(&out, "height", img.height as u32);
-    set_rgba(&out, &rgb_to_rgba(&img));
+    set(&out, "width", img.width());
+    set(&out, "height", img.height());
+    set_rgba(&out, &rgb_to_rgba(img));
     set(&out, "stats", stats_obj(&stats));
     // `stats.memory` is the per-call tracked-heap report (MemoryWatch over the decode).
     set(&out, "memory", memory_obj(stats.memory));
@@ -361,8 +371,8 @@ pub fn encode(
     op: &str,
     beta: i32,
 ) -> Result<Vec<u8>, JsError> {
-    let (w, h) = (width as usize, height as usize);
-    if rgb.len() != w * h * 3 {
+    let stride = usize::try_from(u64::from(width) * 3).map_err(js_err)?;
+    if stride.checked_mul(height as usize) != Some(rgb.len()) {
         return Err(JsError::new("rgb length must be width*height*3"));
     }
     let params = zenjpegai::EncodeParams {
@@ -371,11 +381,13 @@ pub fn encode(
         beta_displacement_log: [beta, beta],
         ..Default::default()
     };
-    let img = RgbImage {
-        width: w,
-        height: h,
-        bit_depth: 8,
-        data: rgb.iter().map(|&b| b as u16).collect(),
-    };
-    state().encoder.encode(img, params).map_err(js_err)
+    let format = PixelFormat::new_const(
+        SampleLayout::RGB8,
+        ColorSpace::untagged(3, zenjpegai::zenpixels::AlphaMode::None),
+    );
+    let img = PixelView::new(rgb, width, height, stride, &format).map_err(js_err)?;
+    state()
+        .encoder
+        .encode_image(ImageView::from_primary(img), params)
+        .map_err(js_err)
 }

@@ -19,6 +19,10 @@
 
 ### QUEUED BREAKING CHANGES
 <!-- Breaking changes that will ship together in the next major (or minor for 0.x) release. -->
+- The CPU and GPU host APIs use zenpixels `ImageView` and `ImageBuf`. Use
+  `encode_image` and `decode_image` in place of the former image types and methods.
+  Image encoding accepts 8- and 10-bit codes. The unstable latent encoder retains
+  the 16-bit reference wire path.
 - `EncodeParams` no longer derives `Eq` (the new `eicci` config carries `f32` loss weights).
 
 ### Added
@@ -34,8 +38,8 @@
   alongside the codestream.
 - `Decoder::decode_image` and `Encoder::encode_image` use zenpixels for native packed RGB
   and planar YUV. Decode keeps 10-bit codes in the low bits of `u16`, carries available
-  color signaling, and shares its output path with the RGB zencodec adapter. Existing
-  `RgbImage`, `YuvImage` and `Picture` callers can continue using their current methods.
+  color signaling, and shares its output path with the RGB zencodec adapter. PNG
+  ingestion and output preserve explicitly signaled 10-bit RGB, including PQ/HLG.
 - The zencodec adapter predicts the displayed RGB dimensions, effective precision and
   color format. Source metadata retains the original CICP, and requests for RGB output
   from YUV streams fail before decoding.

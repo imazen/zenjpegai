@@ -562,8 +562,8 @@ pub fn run_decode(data: &[u8]) {
     // b * 32 checks (small budgets cancel inside the entropy stage).
     let budget = data.last().copied().unwrap_or(0) as u32;
     if budget == 0 {
-        let _ = dec.decode_picture_with(data, &enough::Unstoppable);
+        let _ = dec.decode_image_with(data, &enough::Unstoppable);
     } else {
-        let _ = dec.decode_picture_with(data, &StopAfter::new(budget.saturating_mul(32)));
+        let _ = dec.decode_image_with(data, &StopAfter::new(budget.saturating_mul(32)));
     }
 }

@@ -65,11 +65,11 @@ impl EncodeLimits {
     }
 
     /// Check a `width` x `height` source against every bound and return the memory estimate it
-    /// was judged by. `rate_matched` selects the estimate for [`Encoder::encode_to_bpp`]
+    /// was judged by. `rate_matched` selects the estimate for [`Encoder::encode_image_to_bpp`]
     /// (which holds every model's weights and the best-so-far model's latents while it
     /// searches); `false` is a single fixed-model encode.
     ///
-    /// [`Encoder::encode_to_bpp`]: crate::encoder::Encoder::encode_to_bpp
+    /// [`Encoder::encode_image_to_bpp`]: crate::encoder::Encoder::encode_image_to_bpp
     pub fn check(
         &self,
         width: usize,

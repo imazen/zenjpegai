@@ -149,9 +149,7 @@ fn analysis_tiers_agree_bit_for_bit() {
 use std::path::Path;
 use zenjpegai::decoder::reconstruct::Planes;
 use zenjpegai::encoder::filters::icci::EicciConfig;
-use zenjpegai::encoder::{
-    EncodeParams, Encoder, RegionMode, SourceImage, preprocess_rgb, read_png_rgb8,
-};
+use zenjpegai::encoder::{EncodeParams, Encoder, RegionMode, preprocess, read_png, read_yuv};
 
 /// (`vector`, source image, `model_id`, operating point, `beta_displacement_log`, tools) of
 /// every fixed-model encode `make_reference_streams.sh encoder` produces.
@@ -519,25 +517,19 @@ impl Vector {
             .parent()
             .unwrap()
             .join("masks/img30_roi.png");
-        let mask = read_png_rgb8(&std::fs::read(&path).unwrap_or_else(|e| {
+        let mask = read_png(&std::fs::read(&path).unwrap_or_else(|e| {
             panic!(
                 "{}: {e} (run make_reference_streams.sh encoder)",
                 path.display()
             )
         }))
         .unwrap();
-        let mut planes = Tensor::<u8>::zeros(3, mask.height, mask.width).unwrap();
-        for (i, p) in mask.data.as_chunks::<3>().0.iter().enumerate() {
-            for (c, &v) in p.iter().enumerate() {
-                planes.plane_mut(c)[i] = v as u8;
-            }
-        }
         let picture = source(self.image);
         Some(
             QualityMap::from_roi_mask(
-                &planes,
-                picture.height.div_ceil(16),
-                picture.width.div_ceil(16),
+                mask.as_view(),
+                (picture.height() as usize).div_ceil(16),
+                (picture.width() as usize).div_ceil(16),
             )
             .unwrap(),
         )
@@ -553,10 +545,20 @@ impl Vector {
     }
 }
 
-fn source(image: &str) -> zenjpegai::RgbImage {
+fn decode_rgb(decoder: &zenjpegai::Decoder, stream: &[u8]) -> zenpixels::PixelBuf {
+    decoder
+        .decode_image(stream)
+        .unwrap()
+        .into_parts()
+        .0
+        .into_packed()
+        .unwrap()
+}
+
+fn source(image: &str) -> zenpixels::PixelBuf {
     let path = ref_root().join("data/test").join(image);
     let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-    read_png_rgb8(&bytes).unwrap()
+    common::reference_rgb8(&bytes)
 }
 
 /// Colour pre-processing: bit-exact against the reference's own analysis-transform inputs.
@@ -569,13 +571,20 @@ fn colour_preprocessing_matches_reference() {
         let (vector, image) = (v.name, v.image);
         let dump = load_encoder_dump(&vector_dir(vector).join("enc2"));
         let picture = source(image);
-        let input = preprocess_rgb(&picture).unwrap();
+        let input = preprocess(common::pixels::rgb_input(&picture), None, None)
+            .unwrap()
+            .0;
         for (ccs, (net, plane)) in [("analysis_y", &input.luma), ("analysis_uv", &input.chroma)]
             .into_iter()
             .enumerate()
         {
-            let tiles = Encoder::analysis_tile_grid(picture.width, picture.height, ccs, v.params())
-                .unwrap();
+            let tiles = Encoder::analysis_tile_grid(
+                picture.width() as usize,
+                picture.height() as usize,
+                ccs,
+                v.params(),
+            )
+            .unwrap();
             for (i, t) in tiles.iter().enumerate() {
                 let key = format!("{net}.{i}.in");
                 let want = dump
@@ -683,8 +692,8 @@ fn decisions_match_reference_given_its_latents() {
             .encode_latents(
                 [&yl, &yc],
                 Some([&zy, &zc]),
-                picture.width,
-                picture.height,
+                picture.width() as usize,
+                picture.height() as usize,
                 params,
                 qmap.as_ref(),
             )
@@ -719,9 +728,15 @@ fn encoder_end_to_end_matches_reference() {
     for v in vectors() {
         let (vector, params) = (v.name, v.params());
         let enc = Encoder::new(ref_root().join("models"));
-        let (stream, traces) = enc
-            .encode_traced_with(source(v.image), params, v.quality_map().as_ref())
+        let (stream, context, traces) = enc
+            .encode_image_traced(
+                common::pixels::rgb_input(&source(v.image)),
+                params,
+                v.quality_map().as_ref(),
+                &enough::Unstoppable,
+            )
             .unwrap();
+        assert!(context.is_none());
         let moved = compare_decisions(vector, &traces);
         let reference = std::fs::read(vector_dir(vector).join("stream.bits")).unwrap();
         let ratio = stream.len() as f64 / reference.len() as f64;
@@ -745,25 +760,23 @@ fn encoder_end_to_end_matches_reference() {
         }
         // Our stream must decode, and land on the reference stream's picture.
         let dec = zenjpegai::Decoder::new(ref_root().join("models"));
-        let ours = dec.decode(&stream).unwrap();
-        let theirs = dec.decode(&reference).unwrap();
-        assert_eq!((ours.width, ours.height), (theirs.width, theirs.height));
-        let worst = ours
-            .data
+        let ours = decode_rgb(&dec, &stream);
+        let theirs = decode_rgb(&dec, &reference);
+        assert_eq!(ours.size(), theirs.size());
+        let worst = common::pixels::pixel_codes(&ours)
             .iter()
-            .zip(&theirs.data)
+            .zip(&common::pixels::pixel_codes(&theirs))
             .map(|(a, b)| (*a as i32 - *b as i32).abs())
             .max()
             .unwrap();
-        let differing = ours
-            .data
+        let differing = common::pixels::pixel_codes(&ours)
             .iter()
-            .zip(&theirs.data)
+            .zip(&common::pixels::pixel_codes(&theirs))
             .filter(|(a, b)| a != b)
             .count();
         println!(
             "   vs a decode of the reference stream: {differing} of {} samples differ, worst {worst}",
-            ours.data.len()
+            common::pixels::pixel_codes(&ours).len()
         );
     }
 }
@@ -807,9 +820,15 @@ fn hop_post_filters_encode_end_to_end() {
             ..Default::default()
         });
         let enc = Encoder::new(ref_root().join("models"));
-        let (stream, traces) = enc
-            .encode_traced_with(picture.clone(), params, None)
+        let (stream, context, traces) = enc
+            .encode_image_traced(
+                common::pixels::rgb_input(&picture),
+                params,
+                None,
+                &enough::Unstoppable,
+            )
             .unwrap();
+        assert!(context.is_none());
         let reference = std::fs::read(vector_dir(vector).join("stream.bits")).unwrap();
         let ratio = stream.len() as f64 / reference.len() as f64;
         println!(
@@ -832,8 +851,8 @@ fn hop_post_filters_encode_end_to_end() {
         }
         // Our stream must decode, and score at least the reference stream's PSNR on the
         // source (the documented deviation picks *better* filters, never worse).
-        let ours = dec.decode(&stream).unwrap();
-        let theirs = dec.decode(&reference).unwrap();
+        let ours = decode_rgb(&dec, &stream);
+        let theirs = decode_rgb(&dec, &reference);
         let (p_ours, p_ref) = (
             psnr_vs_source(&ours, &picture),
             psnr_vs_source(&theirs, &picture),
@@ -886,10 +905,19 @@ fn reference_decoder_accepts_our_streams() {
         let (vector, params) = (v.name, v.params());
         let enc = Encoder::new(ref_root().join("models"));
         let stream = match v.quality_map() {
-            None => enc.encode(source(v.image), params).unwrap(),
-            Some(m) => enc
-                .encode_with_quality_map(source(v.image), params, &m)
+            None => enc
+                .encode_image(common::pixels::rgb_input(&source(v.image)), params)
                 .unwrap(),
+            Some(m) => {
+                enc.encode_image_report(
+                    common::pixels::rgb_input(&source(v.image)),
+                    params,
+                    Some(&m),
+                    &enough::Unstoppable,
+                )
+                .unwrap()
+                .0
+            }
         };
         let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/refdec");
         std::fs::create_dir_all(&scratch).unwrap();
@@ -916,26 +944,22 @@ fn reference_decoder_accepts_our_streams() {
         } else {
             ref_decode(&bits, &png, vector);
         }
-        let theirs = read_png_rgb8(&std::fs::read(&png).unwrap()).unwrap();
-        let ours = zenjpegai::Decoder::new(ref_root().join("models"))
-            .decode(&stream)
-            .unwrap();
-        let worst = ours
-            .data
+        let theirs = read_png(&std::fs::read(&png).unwrap()).unwrap();
+        let ours = decode_rgb(&zenjpegai::Decoder::new(ref_root().join("models")), &stream);
+        let worst = common::pixels::pixel_codes(&ours)
             .iter()
-            .zip(&theirs.data)
+            .zip(&common::pixels::pixel_codes(&theirs))
             .map(|(a, b)| (*a as i32 - *b as i32).abs())
             .max()
             .unwrap();
-        let differing = ours
-            .data
+        let differing = common::pixels::pixel_codes(&ours)
             .iter()
-            .zip(&theirs.data)
+            .zip(&common::pixels::pixel_codes(&theirs))
             .filter(|(a, b)| a != b)
             .count();
         println!(
             "{vector}: reference decode differs in {differing} of {} samples, worst {worst}",
-            ours.data.len()
+            common::pixels::pixel_codes(&ours).len()
         );
         assert!(worst <= 1, "{vector}: reference decode differs by {worst}");
     }
@@ -999,7 +1023,7 @@ fn lef_channel_matches_reference() {
 fn rate_matching_hits_the_target() {
     let image = "00030_TE_560x888_8bit_sRGB.png";
     let picture = source(image);
-    let pixels = (picture.width * picture.height) as f64;
+    let pixels = f64::from(picture.width()) * f64::from(picture.height());
     let enc = Encoder::new(ref_root().join("models"));
     let dec = zenjpegai::Decoder::new(ref_root().join("models"));
     // (target bpp, the reference stream encoded at that target with its own rate matcher).
@@ -1013,8 +1037,8 @@ fn rate_matching_hits_the_target() {
     for (target, vector) in cases {
         let path = vector_dir(vector).join("stream.bits");
         let (stream, m) = enc
-            .encode_to_bpp(
-                &picture,
+            .encode_image_to_bpp(
+                common::pixels::rgb_input(&picture),
                 target,
                 EncodeParams {
                     op: OperatingPoint::Bop,
@@ -1050,8 +1074,8 @@ fn rate_matching_hits_the_target() {
             m.bpp
         );
         // The stream must still be a stream.
-        let ours = dec.decode(&stream).unwrap();
-        assert_eq!((ours.width, ours.height), (picture.width, picture.height));
+        let ours = decode_rgb(&dec, &stream);
+        assert_eq!(ours.size(), picture.size());
     }
 }
 
@@ -1089,10 +1113,10 @@ fn likelihood_estimate_picks_the_references_displacements() {
         let dir = vector_dir(vector);
         let path = dir.join("stream.bits");
         let picture = source(image);
-        let pixels = (picture.width * picture.height) as f64;
+        let pixels = f64::from(picture.width()) * f64::from(picture.height());
         let (stream, m) = enc
-            .encode_to_bpp(
-                &picture,
+            .encode_image_to_bpp(
+                common::pixels::rgb_input(&picture),
                 target,
                 EncodeParams {
                     op: OperatingPoint::Bop,
@@ -1251,14 +1275,14 @@ const VECTORS_FORMATS: &[FormatVector] = &[
 
 /// `read_file`: `.yuv` input comes from the reference's `inputs/` directory (geometry, bit
 /// depth and chroma format in the file name), PNG from `data/test`.
-fn formats_source(file: &str) -> SourceImage {
+fn formats_source(file: &str) -> zenpixels::ImageBuf {
     if file.ends_with(".yuv") {
         let dir = vectors_root().parent().unwrap().join("inputs");
         let path = dir.join(file);
         let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-        SourceImage::read_yuv(&path.to_string_lossy(), &bytes).unwrap()
+        zenpixels::ImageBuf::from_primary(read_yuv(&path.to_string_lossy(), &bytes).unwrap())
     } else {
-        SourceImage::from(source(file))
+        zenpixels::ImageBuf::from_primary(source(file))
     }
 }
 
@@ -1291,7 +1315,10 @@ fn formats_streams_match_reference() {
             diff_display,
             ..Default::default()
         };
-        let (stream, traces) = enc.encode_traced(&src, params).unwrap();
+        let (stream, context, traces) = enc
+            .encode_image_traced(src.as_view(), params, None, &enough::Unstoppable)
+            .unwrap();
+        assert!(context.is_none());
         let ours = dec.read_headers(&stream).unwrap().picture;
         assert_eq!(ours.bit_depth, theirs.bit_depth, "{vector}: bit_depth");
         assert_eq!(
@@ -1310,8 +1337,7 @@ fn formats_streams_match_reference() {
         );
         // The tensors committed to the analysis transforms (`enc2` dump) must come out
         // bit-for-bit: they are integer/float data flow, no network numerics.
-        let meta = src.meta(c_ver, c_hor).unwrap();
-        let input = zenjpegai::encoder::preprocess(&src, &meta).unwrap();
+        let (input, _, _) = preprocess(src.as_view(), c_ver, c_hor).unwrap();
         let dump = load_encoder_dump(&vector_dir(vector).join("enc2"));
         assert_eq!(
             input.luma.data,
@@ -1353,7 +1379,7 @@ fn formats_streams_match_reference() {
 #[test]
 #[ignore = "runs the reference decoder (Python); enable with --ignored"]
 fn reference_decoder_accepts_formats_streams() {
-    use zenjpegai::Picture;
+    use zenpixels::ImageSignalView;
     let enc = Encoder::new(ref_root().join("models"));
     let dec = zenjpegai::Decoder::new(ref_root().join("models"));
     let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/refdec");
@@ -1370,8 +1396,8 @@ fn reference_decoder_accepts_formats_streams() {
         let theirs = dec.read_headers(&reference).unwrap().picture;
         let src = formats_source(file);
         let stream = enc
-            .encode(
-                &src,
+            .encode_image(
+                src.as_view(),
                 EncodeParams {
                     model_id: theirs.model_id,
                     beta_displacement_log: theirs.beta_displacement_log,
@@ -1385,10 +1411,10 @@ fn reference_decoder_accepts_formats_streams() {
             .unwrap();
         let bits = scratch.join(format!("{vector}.bits"));
         std::fs::write(&bits, &stream).unwrap();
-        let ours = dec.decode_picture(&stream).unwrap();
+        let ours = dec.decode_image(&stream).unwrap();
         // The output name must carry the picture geometry/format for `write_yuv`.
-        let out = match &ours {
-            Picture::Yuv(y) => {
+        let out = match ours.as_view().primary() {
+            ImageSignalView::Planar(y) => {
                 let fmt = match (theirs.s_ver, theirs.s_hor) {
                     (1, 1) => "444",
                     (1, 2) => "422",
@@ -1397,10 +1423,13 @@ fn reference_decoder_accepts_formats_streams() {
                 };
                 scratch.join(format!(
                     "{vector}_{}x{}_{}bit_{}.yuv",
-                    y.width, y.height, y.bit_depth, fmt
+                    y.width(),
+                    y.height(),
+                    theirs.bit_depth,
+                    fmt
                 ))
             }
-            Picture::Rgb(_) => scratch.join(format!("{vector}.png")),
+            ImageSignalView::Packed(_) => scratch.join(format!("{vector}.png")),
         };
         ref_decode(&bits, &out, vector);
         let reference_out = std::fs::read(&out).unwrap();
@@ -1412,24 +1441,27 @@ fn reference_decoder_accepts_formats_streams() {
                 p.iter().map(|&v| v as u8).collect()
             }
         };
-        let (got, want, depth): (Vec<i64>, Vec<i64>, u8) = match &ours {
-            Picture::Yuv(y) => (
-                [&y.y, &y.u, &y.v]
-                    .iter()
-                    .flat_map(|p| plane_bytes(p, y.bit_depth))
+        let depth = theirs.bit_depth;
+        let (got, want): (Vec<i64>, Vec<i64>) = match ours.as_view().primary() {
+            ImageSignalView::Planar(_) => (
+                plane_bytes(&common::pixels::image_codes(&ours), depth)
+                    .into_iter()
                     .map(i64::from)
                     .collect(),
                 reference_out.iter().map(|&b| i64::from(b)).collect(),
-                y.bit_depth,
             ),
-            Picture::Rgb(rgb) => {
-                let png = zenjpegai::encoder::read_png_rgb(&reference_out).unwrap();
-                // A >8-bit PNG stores the samples shifted left to 16 bit.
-                let shift = (png.bit_depth - rgb.bit_depth) as i64;
+            ImageSignalView::Packed(_) => {
+                let png = read_png(&reference_out).unwrap();
+                let shift = png.format().layout().effective_bits() - depth;
                 (
-                    rgb.data.iter().map(|&v| i64::from(v)).collect(),
-                    png.data.iter().map(|&v| i64::from(v) >> shift).collect(),
-                    rgb.bit_depth,
+                    common::pixels::image_codes(&ours)
+                        .into_iter()
+                        .map(i64::from)
+                        .collect(),
+                    common::pixels::pixel_codes(&png)
+                        .into_iter()
+                        .map(|v| i64::from(v) >> shift)
+                        .collect(),
                 )
             }
         };
@@ -1507,9 +1539,8 @@ fn check_eicci_selection(name: &str, image: &str, cfg: EicciConfig) -> (usize, u
         u: plane(&dump["eicci.in.b"]),
         v: plane(&dump["eicci.in.c"]),
     };
-    let src = SourceImage::Rgb(source(image));
-    let meta = src.meta(None, None).unwrap();
-    let org = icci::org_planes(&src, &meta).unwrap();
+    let src = source(image);
+    let org = icci::org_planes(common::pixels::rgb_input(&src), None, None).unwrap();
     let models = ModelDir::new(ref_root().join("models"));
     let got = icci::select(
         &Engine::new(),
@@ -1612,8 +1643,8 @@ fn reference_decoder_accepts_eicci_stream() {
         std::fs::read(vector_dir("img30_base_eicci_bpp050").join("stream.bits")).unwrap();
     let want = dec.read_headers(&reference).unwrap();
     let stream = Encoder::new(ref_root().join("models"))
-        .encode(
-            source(IMG30),
+        .encode_image(
+            common::pixels::rgb_input(&source(IMG30)),
             EncodeParams {
                 model_id: want.picture.model_id,
                 beta_displacement_log: want.picture.beta_displacement_log,
@@ -1629,12 +1660,11 @@ fn reference_decoder_accepts_eicci_stream() {
     let png = scratch.join("img30_eicci.png");
     std::fs::write(&bits, &stream).unwrap();
     ref_decode(&bits, &png, "img30_eicci");
-    let theirs = read_png_rgb8(&std::fs::read(&png).unwrap()).unwrap();
-    let ours = dec.decode(&stream).unwrap();
-    let worst = ours
-        .data
+    let theirs = read_png(&std::fs::read(&png).unwrap()).unwrap();
+    let ours = decode_rgb(&dec, &stream);
+    let worst = common::pixels::pixel_codes(&ours)
         .iter()
-        .zip(&theirs.data)
+        .zip(&common::pixels::pixel_codes(&theirs))
         .map(|(a, b)| (*a as i32 - *b as i32).abs())
         .max()
         .unwrap();
@@ -1675,8 +1705,8 @@ fn eicci_encode_end_to_end() {
         let want = dec.read_headers(&reference).unwrap();
         let want_icci = want.tools.icci.as_ref().expect("stream without eICCI");
         let stream = enc
-            .encode(
-                source(image),
+            .encode_image(
+                common::pixels::rgb_input(&source(image)),
                 tools(EncodeParams {
                     model_id: want.picture.model_id,
                     beta_displacement_log: want.picture.beta_displacement_log,
@@ -1696,12 +1726,11 @@ fn eicci_encode_end_to_end() {
             "{name}: eICCI tool header differs from the reference's"
         );
         // And our stream still decodes to the reference picture's neighbourhood.
-        let ours = dec.decode(&stream).unwrap();
-        let theirs = dec.decode(&reference).unwrap();
-        let worst = ours
-            .data
+        let ours = decode_rgb(&dec, &stream);
+        let theirs = decode_rgb(&dec, &reference);
+        let worst = common::pixels::pixel_codes(&ours)
             .iter()
-            .zip(&theirs.data)
+            .zip(&common::pixels::pixel_codes(&theirs))
             .map(|(a, b)| (*a as i32 - *b as i32).abs())
             .max()
             .unwrap();
@@ -1723,8 +1752,8 @@ fn eicci_long_list_encodes() {
         )
         .unwrap();
     let stream = enc
-        .encode(
-            source(IMG30),
+        .encode_image(
+            common::pixels::rgb_input(&source(IMG30)),
             EncodeParams {
                 model_id: want.picture.model_id,
                 beta_displacement_log: want.picture.beta_displacement_log,
@@ -1748,7 +1777,7 @@ fn eicci_long_list_encodes() {
             assert!(t.index_uv < 10);
         }
     }
-    dec.decode(&stream).unwrap();
+    decode_rgb(&dec, &stream);
 }
 
 /// Selection is deterministic: every SIMD tier and thread mode must produce the identical
@@ -1772,7 +1801,9 @@ fn eicci_tiers_agree_bit_for_bit() {
     for tier in Tier::available() {
         for parallel in [false, true] {
             let enc = Encoder::with_engine(ref_root().join("models"), Engine::with(tier, parallel));
-            let stream = enc.encode(src.clone(), params).unwrap();
+            let stream = enc
+                .encode_image(common::pixels::rgb_input(&src), params)
+                .unwrap();
             match &first {
                 None => first = Some(stream),
                 Some(f) => assert_eq!(*f, stream, "{tier:?} parallel={parallel}"),
@@ -2122,7 +2153,9 @@ fn reference_decoder_accepts_efe_nonlinear_stream() {
         ..Default::default()
     };
     let enc = Encoder::new(ref_root().join("models"));
-    let stream = enc.encode(source(IMG30), params).unwrap();
+    let stream = enc
+        .encode_image(common::pixels::rgb_input(&source(IMG30)), params)
+        .unwrap();
     // The stream must carry the tool header.
     let headers = read_headers(&zenjpegai::container::Codestream::parse(&stream).unwrap()).unwrap();
     assert!(headers.tools.efe_linear.is_some(), "no EFE linear header");
@@ -2136,14 +2169,11 @@ fn reference_decoder_accepts_efe_nonlinear_stream() {
     let png = scratch.join("enc_img30_efenl.png");
     std::fs::write(&bits, &stream).unwrap();
     ref_decode(&bits, &png, "enc_img30_efenl");
-    let theirs = read_png_rgb8(&std::fs::read(&png).unwrap()).unwrap();
-    let ours = zenjpegai::Decoder::new(ref_root().join("models"))
-        .decode(&stream)
-        .unwrap();
-    let worst = ours
-        .data
+    let theirs = read_png(&std::fs::read(&png).unwrap()).unwrap();
+    let ours = decode_rgb(&zenjpegai::Decoder::new(ref_root().join("models")), &stream);
+    let worst = common::pixels::pixel_codes(&ours)
         .iter()
-        .zip(&theirs.data)
+        .zip(&common::pixels::pixel_codes(&theirs))
         .map(|(a, b)| (*a as i32 - *b as i32).abs())
         .max()
         .unwrap();
@@ -2172,19 +2202,18 @@ const VECTORS_TOOLS_ON: &[(&str, &str, f64)] = &[
 /// PSNR of a decode against the source picture, all samples and channels pooled. For a
 /// gate that measures the *difference* between two decodes of equal-geometry pictures the
 /// channel weighting cancels; the peak is the source's bit depth.
-fn psnr_vs_source(decoded: &zenjpegai::RgbImage, source: &zenjpegai::RgbImage) -> f64 {
-    assert_eq!(
-        (decoded.width, decoded.height, decoded.data.len()),
-        (source.width, source.height, source.data.len())
-    );
-    let peak = ((1u32 << source.bit_depth) - 1) as f64;
-    let mse = decoded
-        .data
+fn psnr_vs_source(decoded: &zenpixels::PixelBuf, source: &zenpixels::PixelBuf) -> f64 {
+    let actual = common::pixels::pixel_codes(decoded);
+    let expected = common::pixels::pixel_codes(source);
+    assert_eq!(decoded.size(), source.size());
+    assert_eq!(actual.len(), expected.len());
+    let peak = ((1u32 << source.format().layout().effective_bits()) - 1) as f64;
+    let mse = actual
         .iter()
-        .zip(&source.data)
-        .map(|(&a, &b)| (a as f64 - b as f64).powi(2))
+        .zip(expected)
+        .map(|(&a, b)| (a as f64 - b as f64).powi(2))
         .sum::<f64>()
-        / decoded.data.len() as f64;
+        / actual.len() as f64;
     10.0 * (peak * peak / mse).log10()
 }
 
@@ -2269,8 +2298,8 @@ fn tools_on_encode(
     let want = dec.read_headers(&reference).unwrap();
     let picture = source(image);
     let (stream, m) = enc
-        .encode_to_bpp(
-            &picture,
+        .encode_image_to_bpp(
+            common::pixels::rgb_input(&picture),
             target,
             EncodeParams {
                 rate_estimate: zenjpegai::encoder::RateEstimate::Likelihood,
@@ -2288,8 +2317,8 @@ fn tools_on_encode(
         m.model_id, m.beta_displacement_log, wmodel, wbeta
     );
     let stream = enc
-        .encode(
-            &picture,
+        .encode_image(
+            common::pixels::rgb_input(&picture),
             EncodeParams {
                 model_id: wmodel,
                 beta_displacement_log: [wbeta; 2],
@@ -2359,13 +2388,13 @@ fn tools_on_ctc_matches_reference() {
         let reference = std::fs::read(dir.join("stream.bits")).unwrap();
         let want = dec.read_headers(&reference).unwrap();
         let picture = source(image);
-        let pixels = (picture.width * picture.height) as f64;
+        let pixels = f64::from(picture.width()) * f64::from(picture.height());
         let (stream, m) = tools_on_encode(&enc, &dec, name, image, target);
         picks += usize::from(
             (m.model_id, m.beta_displacement_log)
                 == (want.picture.model_id, want.picture.beta_displacement_log[0]),
         );
-        let ours = dec.decode(&stream).unwrap();
+        let ours = decode_rgb(&dec, &stream);
 
         // The tool set the stream must carry: RVS + GRFS per component, LSBS, all four
         // post-filter blocks of the TON.
@@ -2463,18 +2492,16 @@ fn tools_on_ctc_matches_reference() {
         let ton_want = cs_want.find(Marker::Ton).map(|p| p.len()).unwrap_or(0);
 
         let rel = stream.len() as f64 / reference.len() as f64 - 1.0;
-        let theirs = dec.decode(&reference).unwrap();
+        let theirs = decode_rgb(&dec, &reference);
         let dp = psnr_vs_source(&ours, &picture) - psnr_vs_source(&theirs, &picture);
-        let differing = ours
-            .data
+        let differing = common::pixels::pixel_codes(&ours)
             .iter()
-            .zip(&theirs.data)
+            .zip(&common::pixels::pixel_codes(&theirs))
             .filter(|(a, b)| a != b)
             .count();
-        let worst = ours
-            .data
+        let worst = common::pixels::pixel_codes(&ours)
             .iter()
-            .zip(&theirs.data)
+            .zip(&common::pixels::pixel_codes(&theirs))
             .map(|(a, b)| (*a as i32 - *b as i32).abs())
             .max()
             .unwrap();
@@ -2493,7 +2520,7 @@ fn tools_on_ctc_matches_reference() {
             ton_got,
             ton_want,
             dp,
-            ours.data.len(),
+            common::pixels::pixel_codes(&ours).len(),
             got.tools.icci.is_some(),
             got.tools.efe_nonlinear.is_some(),
         );
@@ -2553,30 +2580,28 @@ fn reference_decoder_tools_on_psnr() {
         let png = scratch.join(format!("{name}.png"));
         std::fs::write(&bits, &stream).unwrap();
         ref_decode(&bits, &png, name);
-        let ref_ours = read_png_rgb8(&std::fs::read(&png).unwrap()).unwrap();
-        let ref_theirs = read_png_rgb8(
+        let ref_ours = read_png(&std::fs::read(&png).unwrap()).unwrap();
+        let ref_theirs = read_png(
             &std::fs::read(dir.join("decoded.png"))
                 .unwrap_or_else(|e| panic!("{name}/decoded.png: {e}")),
         )
         .unwrap();
         let dp = psnr_vs_source(&ref_ours, &picture) - psnr_vs_source(&ref_theirs, &picture);
-        let worst = ref_ours
-            .data
+        let worst = common::pixels::pixel_codes(&ref_ours)
             .iter()
-            .zip(&ref_theirs.data)
+            .zip(&common::pixels::pixel_codes(&ref_theirs))
             .map(|(a, b)| (*a as i32 - *b as i32).abs())
             .max()
             .unwrap();
-        let differing = ref_ours
-            .data
+        let differing = common::pixels::pixel_codes(&ref_ours)
             .iter()
-            .zip(&ref_theirs.data)
+            .zip(&common::pixels::pixel_codes(&ref_theirs))
             .filter(|(a, b)| a != b)
             .count();
         println!(
             "{name}: reference-decoder PSNR delta {dp:+.4} dB; {differing} of {} samples \
              differ (worst {worst})",
-            ref_ours.data.len()
+            common::pixels::pixel_codes(&ref_ours).len()
         );
         // The same pinned signature as the Rust-decoder leg: the PSNR gap must come from
         // the TON's filter decisions alone, never from a drifting payload.

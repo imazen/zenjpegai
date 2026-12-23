@@ -18,7 +18,11 @@ const UPSTREAM_NOTICE: &str = concat!(
     "repacked without modification by zenjpegai.\n\n",
     include_str!("../../upstream-notices/LICENSE")
 );
-use zenjpegai::{Decoder, EncodeParams, Encoder, Picture};
+use zencodec::encode::{EncodeJob, Encoder as _, EncoderConfig as _};
+use zenjpegai::zenpixels::{
+    ImageBuf, ImageSignal, PixelBuf, PixelFormat, SampleLayout, SampleType,
+};
+use zenjpegai::{Decoder, EncodeParams, Encoder};
 
 const USAGE: &str = "\
 zenjpegai - JPEG AI (ISO/IEC 6048) codec
@@ -65,7 +69,7 @@ OPTIONS:
     --ans-threads <n>  encode: ANS threads per substream (1, 2, 4, 8 or 16)
     --regions <mode>   encode: region partitioning, `dependent` or `independent` (large
                        pictures only; the grid follows the picture size)
-    --quality-map <p>  encode: RGB mask PNG; white areas are coded at a higher quality
+    --quality-map <p>  encode: grayscale or RGB mask PNG; white areas get higher quality
                        (the reference's qp_map_type 3)
     --num-chs <y,uv>   encode: code only the first y / uv latent channels (the stream's
                        num_chs; the decoder reconstructs the rest from the mean)
@@ -494,13 +498,14 @@ fn run() -> Result<(), String> {
             }
             let bytes = std::fs::read(input).map_err(|e| format!("{input}: {e}"))?;
             // `read_file`: ".yuv" is planar YUV, size/depth/format from the file name;
-            // anything else is PNG (8- and 16-bit, like the reference's `read_png`).
+            // anything else is PNG.
             let image = if input.to_lowercase().ends_with("yuv") {
-                zenjpegai::encoder::SourceImage::read_yuv(input, &bytes)
-                    .map_err(|e| format!("{e:?}"))?
+                ImageBuf::from_primary(
+                    zenjpegai::encoder::read_yuv(input, &bytes).map_err(|e| format!("{e:?}"))?,
+                )
             } else {
-                zenjpegai::encoder::SourceImage::from(
-                    zenjpegai::encoder::read_png_rgb(&bytes).map_err(|e| format!("{e:?}"))?,
+                ImageBuf::from_primary(
+                    zenjpegai::encoder::read_png(&bytes).map_err(|e| format!("{e:?}"))?,
                 )
             };
             // The tool set comes from `EncodeParams::tools_on` itself, so a tool added to
@@ -541,12 +546,15 @@ fn run() -> Result<(), String> {
             if let Some((y, uv)) = args.num_chs {
                 params.num_chs = [y, uv];
             }
-            // `--quality-map` (an RGB mask, `qp_map_type` 3) or `--qp-map` (the other
+            // `--quality-map` (a PNG mask, `qp_map_type` 3) or `--qp-map` (the other
             // generators: `noise:`/`roi:`/`variance`, upstream's qp_map_type 2/1/0).
             if args.quality_map.is_some() && args.qp_map.is_some() {
                 return Err("--quality-map and --qp-map are mutually exclusive".into());
             }
-            let latent_hw = (image.height().div_ceil(16), image.width().div_ceil(16));
+            let latent_hw = (
+                (image.height() as usize).div_ceil(16),
+                (image.width() as usize).div_ceil(16),
+            );
             let quality_map = match &args.qp_map {
                 None => None,
                 Some(spec) => {
@@ -554,12 +562,13 @@ fn run() -> Result<(), String> {
                     let parse_i = |s: &str| s.parse::<i32>();
                     let parse_u = |s: &str| s.parse::<usize>();
                     let m = if spec == "variance" {
-                        let meta = image
-                            .meta(params.c_ver, params.c_hor)
-                            .map_err(|e| format!("{e:?}"))?;
-                        let luma = zenjpegai::encoder::preprocess(&image, &meta)
-                            .map_err(|e| format!("{e:?}"))?
-                            .luma;
+                        let (input, _, _) = zenjpegai::encoder::preprocess(
+                            image.as_view(),
+                            params.c_ver,
+                            params.c_hor,
+                        )
+                        .map_err(|e| format!("{e:?}"))?;
+                        let luma = input.luma;
                         zenjpegai::tools::qualmap::QualityMap::from_variance(&luma, 16)
                     } else if let Some(body) = spec.strip_prefix("noise:") {
                         let p: Vec<&str> = body.split(',').collect();
@@ -596,27 +605,19 @@ fn run() -> Result<(), String> {
                     Some(m.map_err(|e| format!("{e:?}"))?)
                 }
             };
-            // `--quality-map`: an RGB mask at picture resolution, white = region of interest.
+            // `--quality-map`: a grayscale or RGB mask at picture resolution, white = region of interest.
             let quality_map = match (quality_map, &args.quality_map) {
                 (Some(m), _) => Some(m),
                 (None, None) => None,
                 (None, Some(path)) => {
                     let bytes = std::fs::read(path).map_err(|e| format!("{path:?}: {e}"))?;
                     let mask =
-                        zenjpegai::encoder::read_png_rgb8(&bytes).map_err(|e| format!("{e:?}"))?;
-                    let mut planes =
-                        zenjpegai::tensor::Tensor::<u8>::zeros(3, mask.height, mask.width)
-                            .map_err(|e| format!("{e:?}"))?;
-                    for (i, p) in mask.data.as_chunks::<3>().0.iter().enumerate() {
-                        for (c, &v) in p.iter().enumerate() {
-                            planes.plane_mut(c)[i] = v as u8;
-                        }
-                    }
+                        zenjpegai::encoder::read_png(&bytes).map_err(|e| format!("{e:?}"))?;
                     Some(
-                        zenjpegai::tools::qualmap::QualityMap::from_roi_mask(
-                            &planes,
-                            image.height().div_ceil(16),
-                            image.width().div_ceil(16),
+                        zenjpegai::QualityMap::from_roi_mask(
+                            mask.as_view(),
+                            latent_hw.0,
+                            latent_hw.1,
                         )
                         .map_err(|e| format!("{e:?}"))?,
                     )
@@ -628,17 +629,29 @@ fn run() -> Result<(), String> {
             for run in 0..args.repeat.max(1) {
                 let t = Instant::now();
                 stream = match args.bpp {
-                    None => match &quality_map {
-                        None => encoder
-                            .encode(&image, params)
-                            .map_err(|e| format!("{e:?}"))?,
-                        Some(m) => encoder
-                            .encode_with_quality_map(&image, params, m)
-                            .map_err(|e| format!("{e:?}"))?,
-                    },
+                    None if args.memory_report || quality_map.is_some() => {
+                        let (stream, context, _) = encoder
+                            .encode_image_report(
+                                image.as_view(),
+                                params,
+                                quality_map.as_ref(),
+                                &enough::Unstoppable,
+                            )
+                            .map_err(|e| format!("{e:?}"))?;
+                        if context.is_some() {
+                            return Err(
+                                "the output file cannot carry the external HDR color context"
+                                    .into(),
+                            );
+                        }
+                        stream
+                    }
+                    None => encoder
+                        .encode_image(image.as_view(), params)
+                        .map_err(|e| format!("{e:?}"))?,
                     Some(bpp) => {
                         let (s, m) = encoder
-                            .encode_to_bpp(&image, bpp, params)
+                            .encode_image_to_bpp(image.as_view(), bpp, params)
                             .map_err(|e| format!("{e:?}"))?;
                         if run == 0 {
                             eprintln!(
@@ -675,7 +688,7 @@ fn run() -> Result<(), String> {
             eprintln!(
                 "{output}: {} bytes ({:.4} bpp)",
                 stream.len(),
-                stream.len() as f64 * 8.0 / (image.width() * image.height()) as f64
+                stream.len() as f64 * 8.0 / (f64::from(image.width()) * f64::from(image.height()))
             );
             if args.memory_report {
                 let est = encoder.estimate_memory(
@@ -719,13 +732,13 @@ fn run() -> Result<(), String> {
                 let t = Instant::now();
                 let (img, stats) = if args.stats {
                     let (img, s) = decoder
-                        .decode_picture_stats(&stream)
+                        .decode_image_stats(&stream, [None; 2], None, &enough::Unstoppable)
                         .map_err(|e| format!("{e:?}"))?;
                     (img, Some(s))
                 } else {
                     (
                         decoder
-                            .decode_picture(&stream)
+                            .decode_image(&stream)
                             .map_err(|e| format!("{e:?}"))?,
                         None,
                     )
@@ -734,15 +747,11 @@ fn run() -> Result<(), String> {
                     print_decode_stats(run, s);
                 }
                 if args.time {
-                    let (width, height) = match &img {
-                        Picture::Rgb(i) => (i.width, i.height),
-                        Picture::Yuv(i) => (i.width, i.height),
-                    };
                     eprintln!(
                         "decode {run}: {:.1} ms ({}x{}, {:?}{})",
                         t.elapsed().as_secs_f64() * 1e3,
-                        width,
-                        height,
+                        img.width(),
+                        img.height(),
                         engine.tier,
                         if run == 0 {
                             ", includes model load"
@@ -767,75 +776,38 @@ fn run() -> Result<(), String> {
                 return Ok(());
             }
             let t = Instant::now();
-            let bytes = match image {
-                // 8 bit: 8-bit PNG. 10 bit: 16-bit PNG, samples in the top bits with the low
-                // bits set, like the reference's `write_file`.
-                Picture::Rgb(image) if image.bit_depth == 8 => {
-                    let pixels: Vec<rgb::Rgb<u8>> = image
-                        .data
-                        .as_chunks::<3>()
-                        .0
-                        .iter()
-                        .map(|p| rgb::Rgb {
-                            r: p[0] as u8,
-                            g: p[1] as u8,
-                            b: p[2] as u8,
-                        })
-                        .collect();
-                    zenpng::encode_rgb8(
-                        imgref::ImgRef::new(&pixels, image.width, image.height),
-                        None,
-                        &zenpng::EncodeConfig::default()
-                            .with_compression(zenpng::Compression::Fast),
-                        &enough::Unstoppable,
-                        &enough::Unstoppable,
-                    )
-                    .map_err(|e| format!("png: {e:?}"))?
-                }
-                Picture::Rgb(image) => {
-                    let shift = 16 - image.bit_depth as u32;
-                    let up = |v: u16| (v << shift) | ((1u16 << shift) - 1);
-                    let pixels: Vec<rgb::Rgb<u16>> = image
-                        .data
-                        .as_chunks::<3>()
-                        .0
-                        .iter()
-                        .map(|p| rgb::Rgb {
-                            r: up(p[0]),
-                            g: up(p[1]),
-                            b: up(p[2]),
-                        })
-                        .collect();
-                    zenpng::encode_rgb16(
-                        imgref::ImgRef::new(&pixels, image.width, image.height),
-                        None,
-                        &zenpng::EncodeConfig::default()
-                            .with_compression(zenpng::Compression::Fast),
-                        &enough::Unstoppable,
-                        &enough::Unstoppable,
-                    )
-                    .map_err(|e| format!("png: {e:?}"))?
-                }
-                // A YUV source stays YUV: raw planar Y, U, V (one byte per sample at 8 bit, two
-                // little-endian bytes at 10 bit), chroma in the source's subsampling.
-                Picture::Yuv(image) => {
+            let bytes = match image.into_parts().0 {
+                ImageSignal::Packed(pixels) => write_png(pixels)?,
+                // Raw YUV is planar Y, Cb, Cr in the source subsampling and precision.
+                ImageSignal::Planar(planes) => {
+                    let y = &planes.planes()[0];
+                    let cb = &planes.planes()[1];
                     if !output.to_ascii_lowercase().ends_with(".yuv") {
                         return Err(format!(
-                            "{input} decodes to YUV {}x{} (chroma {}x{}, {} bit): give an output name ending in .yuv",
-                            image.width,
-                            image.height,
-                            image.chroma_width,
-                            image.chroma_height,
-                            image.bit_depth
+                            "{input} decodes to YUV {}x{} (chroma {}x{}, {} bit). Give an output name ending in .yuv.",
+                            y.width(),
+                            y.height(),
+                            cb.width(),
+                            cb.height(),
+                            y.format().packing().code_bits(y.format().sample())
                         ));
                     }
+                    if planes.color().is_some() || !planes.hdr().is_empty() {
+                        return Err(
+                            "raw .yuv cannot carry the stream's color or HDR metadata".into()
+                        );
+                    }
                     let mut raw = Vec::new();
-                    for plane in [&image.y, &image.u, &image.v] {
-                        for &v in plane {
-                            if image.bit_depth == 8 {
-                                raw.push(v as u8);
+                    for plane in planes.planes() {
+                        for row in plane.rows() {
+                            if cfg!(target_endian = "little")
+                                || plane.format().sample() == SampleType::U8
+                            {
+                                raw.extend_from_slice(row);
                             } else {
-                                raw.extend_from_slice(&v.to_le_bytes());
+                                for &word in row.as_chunks::<2>().0 {
+                                    raw.extend_from_slice(&u16::from_ne_bytes(word).to_le_bytes());
+                                }
                             }
                         }
                     }
@@ -850,6 +822,45 @@ fn run() -> Result<(), String> {
         }
         _ => Err(String::new()),
     }
+}
+
+/// Expand 10-bit JPEG AI codes to the full 16-bit PNG scale and record sBIT.
+fn write_png(mut pixels: PixelBuf) -> Result<Vec<u8>, String> {
+    let depth = pixels.format().layout().effective_bits();
+    let hdr = pixels.hdr();
+    let mut config = zenpng::PngEncoderConfig::new()
+        .with_compression(zenpng::Compression::Fast)
+        .with_cicp(pixels.format().color().to_cicp_lossy())
+        .with_content_light_level(hdr.content_light_level);
+    if depth == 10 {
+        config = config.with_unknown_chunks(vec![zenpng::OwnedAncillaryChunk {
+            tag: *b"sBIT",
+            data: vec![depth; 3],
+            position: zenpng::AncillaryPosition::BeforeIdat,
+        }]);
+    }
+    let mut job = config.job();
+    if let Some(mastering) = hdr.mastering {
+        job = job
+            .with_unfiltered_metadata(zencodec::Metadata::none().with_mastering_display(mastering));
+    }
+    if depth == 10 {
+        for row in pixels.as_view_mut().rows_mut() {
+            for word in row.as_chunks_mut::<2>().0 {
+                let code = u32::from(u16::from_ne_bytes(*word));
+                *word = (((code * 65_535 + 511) / 1_023) as u16).to_ne_bytes();
+            }
+        }
+        let format = PixelFormat::new_const(SampleLayout::RGB16, pixels.format().color().clone());
+        pixels = pixels
+            .reinterpret_bytes(format)
+            .map_err(|e| format!("png: {e:?}"))?;
+    }
+    job.encoder()
+        .map_err(|e| format!("png: {e:?}"))?
+        .encode(pixels.as_view())
+        .map(|output| output.into_vec())
+        .map_err(|e| format!("png: {e:?}"))
 }
 
 /// `decode --stats`: one `run<TAB>stage<TAB>ms` row per measured section, on stderr so it
@@ -911,6 +922,69 @@ fn main() -> ExitCode {
         Err(msg) => {
             eprintln!("error: {msg}");
             ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zenjpegai::zenpixels::{
+        BitPacking, Cicp, ColorSpace, ContentLightLevel, HdrMetadata, MasteringDisplay, Primaries,
+        Transfer,
+    };
+
+    #[test]
+    fn png_rgb10_roundtrips_precision_color_and_hdr() {
+        let codes: Vec<u16> = (0..=1023).flat_map(|code| [code; 3]).collect();
+        let layout = SampleLayout::RGB16
+            .try_with_packing(BitPacking::U10_LSB)
+            .unwrap();
+        for transfer in [16, 18] {
+            let signal = Cicp::new(9, transfer, 0, true);
+            let color =
+                ColorSpace::rgb_full(Primaries::Bt2020, Transfer::from_cicp(transfer).unwrap());
+            let format = PixelFormat::new_const(layout, color);
+            let hdr = HdrMetadata::new(
+                Some(ContentLightLevel::new(1000, 400)),
+                Some(MasteringDisplay::HDR10_REFERENCE),
+            );
+            let input = PixelBuf::from_samples(codes.clone(), 1024, 1, format)
+                .unwrap()
+                .with_hdr(hdr.clone());
+            let png = write_png(input.clone()).unwrap();
+            let decoded = zenpng::decode(
+                &png,
+                &zenpng::PngDecodeConfig::strict(),
+                &enough::Unstoppable,
+            )
+            .unwrap();
+            assert_eq!(
+                decoded.info.significant_bits,
+                Some(zenpng::SignificantBits::Rgb(10, 10, 10))
+            );
+            assert_eq!(decoded.info.cicp, Some(signal));
+            assert_eq!(decoded.info.content_light_level, hdr.content_light_level);
+            assert_eq!(decoded.info.mastering_display, hdr.mastering);
+            let full = decoded.pixels.as_view();
+            let full_codes: Vec<u16> = full
+                .row(0)
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .copied()
+                .map(u16::from_ne_bytes)
+                .collect();
+            assert_eq!(full_codes.first(), Some(&0));
+            assert_eq!(full_codes.last(), Some(&65535));
+            let expansion = codes
+                .iter()
+                .map(|&v| (f64::from(v) * 65535.0 / 1023.0).round() as u16);
+            assert!(full_codes.into_iter().eq(expansion));
+            let restored = zenjpegai::encoder::read_png(&png).unwrap();
+            assert_eq!(restored.format().layout(), layout);
+            assert_eq!(restored.hdr(), hdr);
+            assert_eq!(restored.as_view().row(0), input.as_view().row(0));
         }
     }
 }

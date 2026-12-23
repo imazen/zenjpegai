@@ -1,6 +1,6 @@
 //! `F.interpolate(x, size, mode="bilinear", align_corners=True)` as PyTorch 1.10.2's CPU
 //! build evaluates it — the chroma re-sampler behind `Image.to_420_` / `to_422_` /
-//! `to_format_` (`TensorOps.resize_tensor`), used on the encode side (`SourceImage` chroma
+//! `to_format_` (`TensorOps.resize_tensor`), used on the encode side (source chroma
 //! to the coded subsampling) and by eICCI's `filters::icci` down-sampling.
 //!
 //! For a `[1, 1, H, W]` float32 tensor `upsample_bilinear2d` takes the channels-last kernel:

@@ -53,7 +53,7 @@
 //! mirror of [`JpegAiDecoderConfig`], including the `Default` wired to [`NoModelSource`] (a
 //! default config can estimate but cannot encode). [`EncoderConfig::with_fidelity`] with
 //! [`Fidelity::codec_quality`] maps `q` to a `q / 100` bits-per-pixel target — the units the
-//! reference CLI's `--set_target_bpp` uses — and selects [`crate::Encoder::encode_to_bpp`] (the
+//! reference CLI's `--set_target_bpp` uses — and selects [`crate::Encoder::encode_image_to_bpp`] (the
 //! rate matcher; `EncodeParams::model_id` / `beta_displacement_log` then become its outputs).
 //!
 //! Per-job [`EncodeJob::with_limits`] is enforced the same way as on the decode side: an
@@ -634,11 +634,9 @@ fn headers_to_info(headers: &Headers) -> ImageInfo {
 /// Packed RGB inputs in full-width or LSB-aligned storage.
 static ENCODE_FORMATS: &[PixelFormat] = &[
     PixelFormat::RGB8_SRGB,
-    PixelFormat::RGB16_SRGB,
     PixelFormat::new_const(rgb16_lsb_layout(8), ColorSpace::SRGB),
     PixelFormat::new_const(rgb16_lsb_layout(10), ColorSpace::SRGB),
     PixelFormat::new_const(SampleLayout::RGB8, UNTAGGED_RGB),
-    PixelFormat::new_const(SampleLayout::RGB16, UNTAGGED_RGB),
     PixelFormat::new_const(rgb16_lsb_layout(8), UNTAGGED_RGB),
     PixelFormat::new_const(rgb16_lsb_layout(10), UNTAGGED_RGB),
     PQ10,
@@ -654,7 +652,6 @@ static JPEGAI_ENCODE_CAPS: EncodeCapabilities = EncodeCapabilities::new()
     .with_cicp(true)
     .with_content_light_level(true)
     .with_mastering_display(true)
-    .with_native_16bit(true)
     .with_enforces_max_pixels(true)
     .with_enforces_max_memory(true)
     .with_quality_range(0.0, 100.0)
@@ -667,7 +664,7 @@ static JPEGAI_ENCODE_CAPS: EncodeCapabilities = EncodeCapabilities::new()
 pub struct JpegAiEncoderConfig {
     encoder: Arc<Encoder>,
     params: EncodeParams,
-    /// `Some` = rate-match to this bits-per-pixel target ([`Encoder::encode_to_bpp`]); set by
+    /// `Some` = rate-match to this bits-per-pixel target ([`Encoder::encode_image_to_bpp`]); set by
     /// [`EncoderConfig::with_fidelity`] or [`Self::target_bpp`].
     target_bpp: Option<f64>,
     /// Baked into `encoder` (so the shared model cache can be kept); kept here too so jobs
@@ -724,9 +721,9 @@ impl JpegAiEncoderConfig {
         self
     }
 
-    /// Rate-match to `bpp` bits per pixel ([`Encoder::encode_to_bpp`]): the model and the
+    /// Rate-match to `bpp` bits per pixel ([`Encoder::encode_image_to_bpp`]): the model and the
     /// quantiser displacement become the search's outputs instead of `params`' inputs. `None`
-    /// — the default — is a fixed-model encode ([`Encoder::encode`]).
+    /// — the default — is a fixed-model encode ([`Encoder::encode_image`]).
     #[must_use]
     pub fn target_bpp(mut self, bpp: Option<f64>) -> Self {
         self.target_bpp = bpp;
@@ -914,7 +911,7 @@ impl EncodeJob for JpegAiEncodeJob {
 // ===========================================================================
 
 /// Single-image JPEG AI encoder, bound to a shared [`Encoder`]'s model cache. Produces
-/// exactly the bytes [`Encoder::encode`] (fixed model) or [`Encoder::encode_to_bpp`] (when a
+/// exactly the bytes [`Encoder::encode_image`] (fixed model) or [`Encoder::encode_image_to_bpp`] (when a
 /// rate target is set) produce on the same source — that byte-identity is what
 /// `tests/codec_ref.rs` gates.
 pub struct JpegAiEncoder {

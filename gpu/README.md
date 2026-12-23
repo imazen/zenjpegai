@@ -29,8 +29,8 @@ let ctx = Arc::new(GpuContext::new_async(&ContextOptions::default()).await?);
 let decoder = GpuDecoder::new(ctx.clone(), Box::new(bundle /* ModelBundle */));
 decoder.preload(model_id, op)?; // optional: parse + upload weights before the first picture
 
-// (a) pixels on the CPU: RGB (or YUV planes), same output stage as the CPU decoder.
-let picture = decoder.decode_picture_async(&stream).await?;
+// (a) a zenpixels ImageBuf on the CPU, with RGB or separate YUV planes.
+let picture = decoder.decode_image_async(&stream).await?;
 
 // (b) no float readback: keep the picture on the GPU and draw it.
 let decoded = decoder.decode_to_gpu(&stream)?;      // CPU stages + GPU work queued; returns at once
@@ -44,7 +44,7 @@ if decoded.presentable_on_gpu() {                   // 8-bit 4:4:4 BT.709, no po
     // or, without a WebGPU canvas: zenjpegai_gpu::read_rgba8(&ctx, &tex).await -> RGBA bytes
     // for ImageData (4 bytes per pixel read back instead of 12).
 } else {
-    let (picture, _, _) = decoder.finish(decoded).await?; // post-filters / subsampled / 10 bit
+    let (picture, _) = decoder.finish_image(decoded).await?; // post-filters / subsampled / 10 bit
 }
 ```
 
@@ -205,8 +205,8 @@ Also fixed in this pass:
   the GPU (8/10-bit RGB and YUV at the coded subsampling, half-to-even like the CPU output
   stage) and reads back packed u16 pairs — 201 MB of f32 planes at 4096x4096 become ~100 MB,
   decode wall −20 to −29%.
-- **Cancellation / `max_channels`** (item 3): `decode_picture_async_with`,
-  `decode_to_gpu_with`, `decode_with` take the same `enough::Stop` token the CPU path uses,
+- **Cancellation / `max_channels`** (item 3): `decode_image_with_async`,
+  `decode_to_gpu_with`, `decode_image_with` take the same `enough::Stop` token the CPU path uses,
   checked between submits, and a channel limit for progressive decode; tests in
   `tests/decode_ref.rs`.
 

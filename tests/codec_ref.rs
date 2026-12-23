@@ -25,18 +25,15 @@ fn decode_matches_the_plain_api_bit_for_bit() {
     let stream = std::fs::read(vector_dir("img01_base_off_bpp050").join("stream.bits")).unwrap();
 
     let direct = zenjpegai::Decoder::new(ref_root().join("models"));
-    let want = direct.decode(&stream).unwrap();
-
+    let want = direct.decode_image(&stream).unwrap();
+    let want = want.as_view().primary().into_packed().unwrap();
     let models: Arc<dyn zenjpegai::model::ModelSource + Send + Sync> =
         Arc::new(ModelDir::new(ref_root().join("models")));
     let config = JpegAiDecoderConfig::new(models, Engine::new());
     let job = config.clone().job();
     let info = job.probe(&stream).unwrap();
     let predicted = job.output_info(&stream).unwrap();
-    assert_eq!(
-        (info.width, info.height),
-        (want.width as u32, want.height as u32)
-    );
+    assert_eq!((info.width, info.height), (want.width(), want.height()));
 
     let job = config.job();
     let output = job
@@ -50,21 +47,11 @@ fn decode_matches_the_plain_api_bit_for_bit() {
         PixelFormat::new_const(SampleLayout::RGB8, UNTAGGED_RGB)
     );
     assert_eq!(pixels.format(), &predicted.native_format);
-    assert_eq!(pixels.width() as usize, want.width);
-    assert_eq!(pixels.height() as usize, want.height);
+    assert_eq!(pixels.width(), want.width());
+    assert_eq!(pixels.height(), want.height());
 
-    // `want.data` is interleaved u16 RGB at `want.bit_depth`; the bridge narrows to u8 when
-    // `bit_depth <= 8` (this stream is 8-bit).
-    assert!(want.bit_depth <= 8, "test assumes an 8-bit stream");
-    let mut expected = Vec::with_capacity(want.data.len());
-    for &s in &want.data {
-        expected.push(s as u8);
-    }
-    let mut got = Vec::with_capacity(expected.len());
-    for row in pixels.rows() {
-        got.extend_from_slice(row);
-    }
-    assert_eq!(got, expected);
+    assert_eq!(want.format().layout().effective_bits(), 8);
+    assert!(pixels.rows().eq(want.rows()));
 }
 
 #[test]
@@ -72,14 +59,15 @@ fn rgb10_output_info_matches_cropped_decode_and_signaled_color() {
     use zenpixels::{BitPacking, Cicp as PixelCicp, ContentLightLevel};
 
     let encoder = zenjpegai::Encoder::new(ref_root().join("models"));
+    let input = common::pixels::rgb_fixture(
+        97,
+        65,
+        10,
+        (0..97 * 65 * 3).map(|i| ((i * 97) % 1024) as u16).collect(),
+    );
     let stream = encoder
-        .encode(
-            zenjpegai::RgbImage {
-                width: 97,
-                height: 65,
-                bit_depth: 10,
-                data: (0..97 * 65 * 3).map(|i| ((i * 97) % 1024) as u16).collect(),
-            },
+        .encode_image(
+            common::pixels::rgb_input(&input),
             EncodeParams {
                 diff_display: (5, 3),
                 ..EncodeParams::default()
@@ -204,8 +192,6 @@ fn advertised_rgb_encodings_preserve_the_expected_precision() {
             (16, 10),
             (16, 10),
             (16, 10),
-            (16, 16),
-            (16, 16),
         ]
     );
 
@@ -229,14 +215,10 @@ fn advertised_rgb_encodings_preserve_the_expected_precision() {
             PixelBuf::from_samples(data.clone(), width, height, format)
         }
         .unwrap();
+        let untagged = common::pixels::rgb_fixture(width, height, bit_depth, data);
         let expected = encoder
-            .encode(
-                zenjpegai::RgbImage {
-                    width: width as usize,
-                    height: height as usize,
-                    bit_depth,
-                    data,
-                },
+            .encode_image(
+                common::pixels::rgb_input(&untagged),
                 EncodeParams::default(),
             )
             .unwrap();
@@ -312,34 +294,27 @@ fn models() -> Arc<dyn zenjpegai::model::ModelSource + Send + Sync> {
 
 /// Decode `img01_base_off_bpp050` once and hand its 8-bit interleaved RGB bytes back — the
 /// encode source every test below shares, so no PNG reader is needed.
-fn decoded_rgb8() -> (zenjpegai::RgbImage, Vec<u8>) {
+fn decoded_rgb8() -> zenpixels::ImageBuf {
     let stream = std::fs::read(vector_dir("img01_base_off_bpp050").join("stream.bits")).unwrap();
     let img = zenjpegai::Decoder::new(ref_root().join("models"))
-        .decode(&stream)
+        .decode_image(&stream)
         .unwrap();
-    assert!(img.bit_depth <= 8, "test assumes an 8-bit stream");
-    (img.clone(), img.data.iter().map(|&s| s as u8).collect())
+    assert_eq!(rgb8_view(&img).format().layout().effective_bits(), 8);
+    img
 }
 
-fn rgb8_slice<'a>(img: &zenjpegai::RgbImage, rgb: &'a [u8]) -> zenpixels::PixelView<'a> {
-    zenpixels::PixelView::new(
-        rgb,
-        img.width as u32,
-        img.height as u32,
-        img.width * 3,
-        PixelFormat::new_const(SampleLayout::RGB8, UNTAGGED_RGB),
-    )
-    .unwrap()
+fn rgb8_view(img: &zenpixels::ImageBuf) -> zenpixels::PixelView<'_> {
+    img.as_view().primary().into_packed().unwrap()
 }
 
 /// The E9 gate: the trait path encodes byte-for-byte what `Encoder::encode` does.
 #[test]
 fn encode_matches_the_plain_api_byte_for_byte() {
-    let (img, rgb) = decoded_rgb8();
+    let img = decoded_rgb8();
     let params = EncodeParams::default();
 
     let direct = zenjpegai::Encoder::new(ref_root().join("models"))
-        .encode(&img, params)
+        .encode_image(img.as_view(), params)
         .unwrap();
 
     let out = JpegAiEncoderConfig::new(models(), Engine::new())
@@ -347,7 +322,7 @@ fn encode_matches_the_plain_api_byte_for_byte() {
         .job()
         .encoder()
         .unwrap()
-        .encode(rgb8_slice(&img, &rgb))
+        .encode(rgb8_view(&img))
         .unwrap();
     assert_eq!(out.data(), direct.as_slice());
     // JPEG AI codestream: JPEG XS-style SOC/SOT markers 0xFF80 / 0xFF82.
@@ -359,11 +334,11 @@ fn encode_matches_the_plain_api_byte_for_byte() {
 /// extension.
 #[test]
 fn rate_matched_encode_matches_the_plain_api() {
-    let (img, rgb) = decoded_rgb8();
+    let img = decoded_rgb8();
     let params = EncodeParams::default();
 
     let (direct, matched) = zenjpegai::Encoder::new(ref_root().join("models"))
-        .encode_to_bpp(&img, 0.5, params)
+        .encode_image_to_bpp(img.as_view(), 0.5, params)
         .unwrap();
 
     let config = JpegAiEncoderConfig::new(models(), Engine::new())
@@ -377,7 +352,7 @@ fn rate_matched_encode_matches_the_plain_api() {
         .job()
         .encoder()
         .unwrap()
-        .encode(rgb8_slice(&img, &rgb))
+        .encode(rgb8_view(&img))
         .unwrap();
     assert_eq!(out.data(), direct.as_slice());
     let reported = out
@@ -387,48 +362,25 @@ fn rate_matched_encode_matches_the_plain_api() {
     assert_eq!(*reported, matched);
 }
 
-/// 16-bit input takes the `Rgb16` branch of the slice conversion and is still byte-identical
-/// to the plain API on the same `RgbImage`.
+/// The adapter must preserve 10-bit codes in u16 storage, matching the direct encoder.
 #[test]
-fn encode_16bit_matches_the_plain_api() {
-    let (img, _) = decoded_rgb8();
-    // Re-label the 8-bit decode as 16-bit source samples (the encoder reads u16 lanes).
-    let src = zenjpegai::RgbImage {
-        bit_depth: 16,
-        data: img.data.iter().map(|&s| s << 8).collect(),
-        ..img.clone()
-    };
+fn encode_rgb10_matches_the_plain_api() {
+    let img = decoded_rgb8();
+    let samples = common::pixels::image_codes(&img)
+        .into_iter()
+        .map(|v| (v << 2) | 1)
+        .collect();
+    let input = common::pixels::rgb_fixture(img.width(), img.height(), 10, samples);
     let params = EncodeParams::default();
-
     let direct = zenjpegai::Encoder::new(ref_root().join("models"))
-        .encode(&src, params)
+        .encode_image(common::pixels::rgb_input(&input), params)
         .unwrap();
-
-    let mut buf = zenpixels::PixelBuf::new(
-        src.width as u32,
-        src.height as u32,
-        PixelFormat::new_const(SampleLayout::RGB16, UNTAGGED_RGB),
-    )
-    .unwrap();
-    {
-        let mut view = buf.as_view_mut();
-        for (y, row) in view.rows_mut().enumerate() {
-            for (dst, &s) in row
-                .as_chunks_mut::<2>()
-                .0
-                .iter_mut()
-                .zip(&src.data[y * src.width * 3..(y + 1) * src.width * 3])
-            {
-                *dst = s.to_ne_bytes();
-            }
-        }
-    }
     let out = JpegAiEncoderConfig::new(models(), Engine::new())
         .params(params)
         .job()
         .encoder()
         .unwrap()
-        .encode(buf.as_view())
+        .encode(input.as_view())
         .unwrap();
     assert_eq!(out.data(), direct.as_slice());
 }
@@ -444,7 +396,7 @@ fn stop_token_cancels_encode() {
         }
     }
 
-    let (img, rgb) = decoded_rgb8();
+    let img = decoded_rgb8();
     let err = JpegAiEncoderConfig::new(models(), Engine::new())
         .job()
         .with_pulse(zencodec::SharedPulse::new(
@@ -452,7 +404,7 @@ fn stop_token_cancels_encode() {
         ))
         .encoder()
         .unwrap()
-        .encode(rgb8_slice(&img, &rgb))
+        .encode(rgb8_view(&img))
         .unwrap_err();
     assert_eq!(
         err.category(),
@@ -465,8 +417,8 @@ fn stop_token_cancels_encode() {
 /// after it, and generous limits leave the bytes alone.
 #[test]
 fn encode_job_limits_are_enforced() {
-    let (img, rgb) = decoded_rgb8();
-    let pixels = img.width as u64 * img.height as u64;
+    let img = decoded_rgb8();
+    let pixels = u64::from(img.width()) * u64::from(img.height());
     let config = JpegAiEncoderConfig::new(models(), Engine::new());
 
     let err = config
@@ -475,7 +427,7 @@ fn encode_job_limits_are_enforced() {
         .with_limits(zencodec::ResourceLimits::none().with_max_pixels(pixels - 1))
         .encoder()
         .unwrap()
-        .encode(rgb8_slice(&img, &rgb))
+        .encode(rgb8_view(&img))
         .unwrap_err();
     assert_eq!(
         err.category(),
@@ -491,7 +443,7 @@ fn encode_job_limits_are_enforced() {
         .with_limits(zencodec::ResourceLimits::none().with_max_output(64))
         .encoder()
         .unwrap()
-        .encode(rgb8_slice(&img, &rgb))
+        .encode(rgb8_view(&img))
         .unwrap_err();
     assert_eq!(
         err.category(),
@@ -502,7 +454,7 @@ fn encode_job_limits_are_enforced() {
 
     // Generous limits are a pass-through.
     let direct = zenjpegai::Encoder::new(ref_root().join("models"))
-        .encode(&img, EncodeParams::default())
+        .encode_image(img.as_view(), EncodeParams::default())
         .unwrap();
     let out = config
         .job()
@@ -513,7 +465,7 @@ fn encode_job_limits_are_enforced() {
         )
         .encoder()
         .unwrap()
-        .encode(rgb8_slice(&img, &rgb))
+        .encode(rgb8_view(&img))
         .unwrap();
     assert_eq!(out.data(), direct.as_slice());
 }
@@ -521,7 +473,7 @@ fn encode_job_limits_are_enforced() {
 /// The config's own `EncodeLimits` bake into the shared `Encoder` and refuse on their own.
 #[test]
 fn encode_config_limits_are_enforced() {
-    let (img, rgb) = decoded_rgb8();
+    let img = decoded_rgb8();
     let config = JpegAiEncoderConfig::with_limits(
         models(),
         Engine::new(),
@@ -531,7 +483,7 @@ fn encode_config_limits_are_enforced() {
         .job()
         .encoder()
         .unwrap()
-        .encode(rgb8_slice(&img, &rgb))
+        .encode(rgb8_view(&img))
         .unwrap_err();
     assert_eq!(
         err.category(),
@@ -553,6 +505,7 @@ fn encode_refuses_unsupported_descriptors() {
             .with_range(zenpixels::SignalRange::Narrow)
             .unwrap(),
         PixelFormat::RGB16_BT2100_PQ,
+        PixelFormat::RGB16_SRGB,
     ] {
         // `PixelBuf` (not a raw `Vec<u8>`) so 16-bit formats pass its alignment check.
         let buf = zenpixels::PixelBuf::new(8, 8, format.clone()).unwrap();
@@ -578,16 +531,16 @@ fn encode_refuses_unsupported_descriptors() {
 /// verbatim (E8's live-vs-pool split maps onto est vs max).
 #[test]
 fn encode_resource_estimate_is_the_calibrated_model() {
-    let (img, _) = decoded_rgb8();
+    let img = decoded_rgb8();
     let image = zencodec::estimate::ImageCharacteristics::new(
-        img.width as u32,
-        img.height as u32,
+        img.width(),
+        img.height(),
         zenpixels::PixelFormat::RGB8_SRGB,
     );
     let compute = zencodec::estimate::ComputeEnvironment::conservative();
     let calibrated = zenjpegai::estimate_encode_memory(
-        img.width as u64,
-        img.height as u64,
+        u64::from(img.width()),
+        u64::from(img.height()),
         zenjpegai::header::OperatingPoint::Bop,
         false,
     );
@@ -605,8 +558,8 @@ fn encode_resource_estimate_is_the_calibrated_model() {
         .target_bpp(Some(0.5))
         .estimate_encode_resources(&image, &compute);
     let calibrated_rm = zenjpegai::estimate_encode_memory(
-        img.width as u64,
-        img.height as u64,
+        u64::from(img.width()),
+        u64::from(img.height()),
         zenjpegai::header::OperatingPoint::Bop,
         true,
     );

@@ -388,10 +388,10 @@ fn main() {
             continue;
         }
         let t = Instant::now();
-        gpu.decode(&stream).expect("gpu decode");
+        gpu.decode_image(&stream).expect("gpu decode");
         let first_ms = ms(t);
-        cpu_dec_mt.decode(&stream).expect("cpu decode");
-        cpu_dec_1t.decode(&stream).expect("cpu decode");
+        cpu_dec_mt.decode_image(&stream).expect("cpu decode");
+        cpu_dec_1t.decode_image(&stream).expect("cpu decode");
         let (mut wall, mut dev, mut sub, mut mt, mut st) = (vec![], vec![], vec![], vec![], vec![]);
         let (mut tiles, mut dispatches) = (0, 0);
         for _ in 0..a.rounds {
@@ -400,7 +400,7 @@ fn main() {
             let d = gpu
                 .decode_to_gpu_with(&stream, GpuOut::Quantized)
                 .expect("gpu decode");
-            let (_, timing) = pollster::block_on(gpu.finish_picture(d)).expect("gpu finish");
+            let (_, timing) = pollster::block_on(gpu.finish_image(d)).expect("gpu finish");
             wall.push(ms(t));
             if let Some(ns) = timing.gpu_ns {
                 dev.push(ns as f64 / 1e6);
@@ -408,10 +408,10 @@ fn main() {
             sub.push((timing.upload_host_ns + timing.submit_host_ns) as f64 / 1e6);
             (tiles, dispatches) = (timing.tiles, timing.dispatches);
             let t = Instant::now();
-            cpu_dec_mt.decode(&stream).expect("cpu decode");
+            cpu_dec_mt.decode_image(&stream).expect("cpu decode");
             mt.push(ms(t));
             let t = Instant::now();
-            cpu_dec_1t.decode(&stream).expect("cpu decode");
+            cpu_dec_1t.decode_image(&stream).expect("cpu decode");
             st.push(ms(t));
         }
         let dev = if dev.is_empty() {

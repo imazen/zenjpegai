@@ -510,7 +510,7 @@ the authored fallback than a 4-second decode.
 **Graceful degradation knobs** (`pool.decode(stream, opts)` / `installJpegAiPolyfill(opts)`):
 `maxChannels: [y, uv]` caps the latent channels decoded per component — the reference's
 `num_decode_chs` progressive path (wasm exports `decodePartial`/`presentPartial`;
-`Decoder::decode_picture_stats_progressive` / `GpuDecoder::decode_to_gpu_progressive` in Rust).
+`Decoder::decode_image_stats` / `GpuDecoder::decode_to_gpu_progressive` in Rust).
 Measured honestly: it truncates only the residual ANS stage — the latent networks and
 synthesis still run at full channel count, exactly like the reference — so the saving is a few
 percent of a ~1 s simd decode (the residual stage is ~1-3 ms at `Date.now()`'s 1 ms

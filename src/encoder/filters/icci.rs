@@ -18,7 +18,7 @@
 use alloc::vec::Vec;
 
 use crate::decoder::reconstruct::Planes;
-use crate::encoder::colour::{Source, SourceImage, SourceMeta};
+use crate::encoder::colour::{Source, SourceMeta};
 use crate::encoder::msssim;
 use crate::error::{Error, Result};
 use crate::filters::icci::{CHROMA_SHORT_LIST, FilterTile, LUMA_SHORT_LIST};
@@ -204,8 +204,14 @@ pub fn enc_tile_layout(
 /// range at the source's own size (`convert_range_` + `to_YUV_`; `to_444_` is the identity
 /// for the only sources the tool runs on). A `diff_display` border means this is larger
 /// than the displayed `rec` — [`select`] reads its top-left `rec`-sized area.
-pub fn org_planes(src: &SourceImage, meta: &SourceMeta) -> Result<Planes> {
-    org_source_planes(&Source::Legacy(src), meta)
+pub fn org_planes(
+    image: zenpixels::ImageView<'_>,
+    c_ver: Option<u8>,
+    c_hor: Option<u8>,
+) -> Result<Planes> {
+    let source = Source::new(image)?;
+    let (meta, _) = source.describe(c_ver, c_hor, None)?;
+    org_source_planes(&source, &meta)
 }
 
 pub(crate) fn org_source_planes(src: &Source<'_>, meta: &SourceMeta) -> Result<Planes> {

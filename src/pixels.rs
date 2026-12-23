@@ -7,7 +7,6 @@ use zenpixels::{
 };
 
 use crate::error::{Error, Result};
-use crate::header::BIT_DEPTHS;
 
 pub(crate) const IMAGE_ALLOCATION_FAILURE: &str = "cannot allocate image samples";
 
@@ -62,8 +61,10 @@ pub(crate) fn code_depth(storage: SampleType, packing: BitPacking) -> Result<u8>
             ));
         }
     };
-    if !BIT_DEPTHS.contains(&depth) {
-        return Err(Error::Unsupported("sample precision cannot be signaled"));
+    if !matches!(depth, 8 | 10) {
+        return Err(Error::Unsupported(
+            "JPEG AI image encoding supports 8- and 10-bit samples",
+        ));
     }
     Ok(depth)
 }

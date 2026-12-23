@@ -36,8 +36,8 @@ fn stop_aborts_a_large_decode_early() {
         after: usize::MAX,
         checks: AtomicUsize::new(0),
     };
-    let full = dec.decode_with(&stream, &count).unwrap();
-    assert_eq!((full.width, full.height), (2096, 1400));
+    let full = dec.decode_image_with(&stream, &count).unwrap();
+    assert_eq!((full.width(), full.height()), (2096, 1400));
     let total = count.checks.load(Ordering::Relaxed);
     assert!(total >= 40, "only {total} stop checks in a 2.9 MP decode");
 
@@ -47,7 +47,7 @@ fn stop_aborts_a_large_decode_early() {
             after,
             checks: AtomicUsize::new(0),
         };
-        let err = dec.decode_with(&stream, &stop).unwrap_err();
+        let err = dec.decode_image_with(&stream, &stop).unwrap_err();
         assert_eq!(
             *err.error(),
             Error::Cancelled(enough::StopReason::Cancelled),
@@ -56,7 +56,11 @@ fn stop_aborts_a_large_decode_early() {
         assert_eq!(stop.checks.load(Ordering::Relaxed), after + 1);
     }
     // The decoder is still usable and deterministic afterwards.
-    assert_eq!(dec.decode(&stream).unwrap(), full);
+    let again = dec.decode_image(&stream).unwrap();
+    assert_eq!(
+        common::pixels::image_codes(&again),
+        common::pixels::image_codes(&full)
+    );
 }
 
 /// Same as [`stop_aborts_a_large_decode_early`] but on a stream that enables post-filters
@@ -73,8 +77,8 @@ fn stop_aborts_a_filtered_decode_early() {
         after: usize::MAX,
         checks: AtomicUsize::new(0),
     };
-    let full = dec.decode_with(&stream, &count).unwrap();
-    assert_eq!((full.width, full.height), (2096, 1400));
+    let full = dec.decode_image_with(&stream, &count).unwrap();
+    assert_eq!((full.width(), full.height()), (2096, 1400));
     let total = count.checks.load(Ordering::Relaxed);
     assert!(
         total >= 40,
@@ -86,7 +90,7 @@ fn stop_aborts_a_filtered_decode_early() {
             after,
             checks: AtomicUsize::new(0),
         };
-        let err = dec.decode_with(&stream, &stop).unwrap_err();
+        let err = dec.decode_image_with(&stream, &stop).unwrap_err();
         assert_eq!(
             *err.error(),
             Error::Cancelled(enough::StopReason::Cancelled),
@@ -94,7 +98,11 @@ fn stop_aborts_a_filtered_decode_early() {
         );
         assert_eq!(stop.checks.load(Ordering::Relaxed), after + 1);
     }
-    assert_eq!(dec.decode(&stream).unwrap(), full);
+    let again = dec.decode_image(&stream).unwrap();
+    assert_eq!(
+        common::pixels::image_codes(&again),
+        common::pixels::image_codes(&full)
+    );
 }
 
 /// Peak tracked heap of `zenjpegai decode --discard --pool-mb 0` (multi-thread — the estimate
@@ -155,12 +163,7 @@ fn encode_limits_reject_from_the_size_alone() {
     // A models directory that does not exist: a limit violation must surface before any
     // checkpoint is touched.
     let nowhere = ref_root().join("no-such-models-dir");
-    let image = zenjpegai::encoder::SourceImage::from(zenjpegai::RgbImage {
-        width: 560,
-        height: 888,
-        bit_depth: 8,
-        data: vec![0u16; 3 * 560 * 888],
-    });
+    let image = common::pixels::rgb_fixture(560, 888, 8, vec![0u16; 3 * 560 * 888]);
     for limits in [
         EncodeLimits::none().with_max_pixels(560 * 888 - 1),
         EncodeLimits::none().with_max_dimensions(559, 888),
@@ -168,7 +171,10 @@ fn encode_limits_reject_from_the_size_alone() {
     ] {
         let err = zenjpegai::Encoder::new(&nowhere)
             .limits(limits)
-            .encode(&image, zenjpegai::EncodeParams::default())
+            .encode_image(
+                common::pixels::rgb_input(&image),
+                zenjpegai::EncodeParams::default(),
+            )
             .unwrap_err();
         assert!(matches!(err.error(), Error::LimitExceeded(_)), "{err:?}");
     }
@@ -189,11 +195,11 @@ fn limits_reject_from_the_header_alone() {
     ] {
         let err = Decoder::new(&nowhere)
             .limits(limits)
-            .decode(&stream)
+            .decode_image(&stream)
             .unwrap_err();
         assert!(matches!(err.error(), Error::LimitExceeded(_)), "{err:?}");
     }
     // Within bounds the same decoder gets as far as the missing checkpoints.
-    let err = Decoder::new(&nowhere).decode(&stream).unwrap_err();
+    let err = Decoder::new(&nowhere).decode_image(&stream).unwrap_err();
     assert!(matches!(err.error(), Error::Model(_)), "{err:?}");
 }

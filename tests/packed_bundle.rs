@@ -40,17 +40,20 @@ fn bundle_decodes_bit_identically() {
         let engine = Engine::new();
         let from_pth = Decoder::with_engine(ref_root().join("models"), engine);
         let id = from_pth.read_headers(&stream).unwrap().picture.model_id as usize;
-        let expect = from_pth.decode(&stream).unwrap();
+        let expect = from_pth.decode_image(&stream).unwrap();
 
         let bytes = pack(&[id], &[op], true, true);
         let bundle = PackedBundle::parse(bytes).unwrap();
         assert_eq!(bundle.paths().count(), 4, "{name}");
         assert_eq!(bundle.notice(), "notice text");
         let got = Decoder::with_source(Box::new(bundle), engine)
-            .decode(&stream)
+            .decode_image(&stream)
             .unwrap();
-        assert_eq!((got.width, got.height), (expect.width, expect.height));
-        assert!(got.data == expect.data, "{name}: bundle pixels differ");
+        assert_eq!(got.size(), expect.size());
+        assert!(
+            common::pixels::image_codes(&got) == common::pixels::image_codes(&expect),
+            "{name}: bundle pixels differ"
+        );
 
         // The same from a common part and a synthesis part fetched separately.
         let mut split = PackedBundle::parse(pack(&[id], &[op], true, false)).unwrap();
@@ -58,10 +61,10 @@ fn bundle_decodes_bit_identically() {
         split.add(pack(&[id], &[op], false, true)).unwrap();
         assert_eq!(split.paths().count(), 4);
         let got = Decoder::with_source(Box::new(split), engine)
-            .decode(&stream)
+            .decode_image(&stream)
             .unwrap();
         assert!(
-            got.data == expect.data,
+            common::pixels::image_codes(&got) == common::pixels::image_codes(&expect),
             "{name}: split bundle pixels differ"
         );
     }
@@ -164,6 +167,6 @@ fn zjb2_members_hold_rounded_f16_and_exact_integers() {
     assert_eq!(mixed.paths().count(), 4);
     let stream = std::fs::read(vector_dir("img30_base_off_bpp050").join("stream.bits")).unwrap();
     Decoder::with_source(Box::new(mixed), Engine::new())
-        .decode(&stream)
+        .decode_image(&stream)
         .unwrap();
 }

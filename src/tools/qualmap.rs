@@ -191,38 +191,64 @@ impl QualityMap {
         Self::from_qp(&qp)
     }
 
-    /// `generate_qp_map_byROI_map` with `adjust_qp = 1`: a white (255, 255, 255) pixel of the
-    /// mask means +6, anything else -3. The mask is resized to a whole multiple of the latent
-    /// size with nearest-neighbour interpolation, then max-pooled down to it.
+    /// Pool a packed Gray8 or RGB8 ROI mask onto the `h × w` latent grid.
     ///
-    /// `mask` is `[3, mh, mw]`, 8-bit RGB.
-    #[cfg_attr(not(feature = "unstable-internals"), doc(hidden))]
-    pub fn from_roi_mask(mask: &Tensor<u8>, h: usize, w: usize) -> Result<Self> {
-        if mask.c != 3 || h == 0 || w == 0 || mask.h == 0 || mask.w == 0 {
+    /// Nearest-neighbor resizing aligns the mask to the grid. A cell with a
+    /// maximum code of 255 in every channel receives +6. Other cells receive -3.
+    /// A grayscale code applies to all channels. Color interpretation does not
+    /// affect the mask.
+    pub fn from_roi_mask(mask: zenpixels::PixelView<'_>, h: usize, w: usize) -> Result<Self> {
+        use zenpixels::{Orientation, SampleLayout};
+        let channels = match mask.format().layout() {
+            SampleLayout::GRAY8 => 1,
+            SampleLayout::RGB8 => 3,
+            _ => {
+                return Err(Error::InvalidArgument(
+                    "quality map: expected Gray8 or RGB8 mask",
+                ));
+            }
+        };
+        let (mh, mw) = (mask.height() as usize, mask.width() as usize);
+        if h == 0 || w == 0 || mh == 0 || mw == 0 || mask.orientation() != Orientation::Identity {
             return Err(Error::InvalidArgument("quality map: bad ROI mask"));
         }
-        let (dy, dx) = (mask.h.div_ceil(h), mask.w.div_ceil(w));
-        let (ih, iw) = (dy * h, dx * w);
+        let (dy, dx) = (mh.div_ceil(h), mw.div_ceil(w));
+        let aligned = |step: usize, cells: usize| {
+            step.checked_mul(cells)
+                .and_then(|n| u32::try_from(n).ok())
+                .ok_or(Error::InvalidArgument(
+                    "quality map: ROI grid size overflow",
+                ))
+        };
+        let (ih, iw) = (aligned(dy, h)?, aligned(dx, w)?);
         let mut qp = Tensor::<i32>::zeros(1, h, w)?;
         for by in 0..h {
             for bx in 0..w {
-                // `F.interpolate` with no mode is nearest neighbour (source index
-                // `floor(dst * in / out)`), then `max_pool2d` per channel, and only then are the
-                // three channels compared with 255.
+                // Resize first, then pool independently per channel.
                 let mut maxima = [0u8; 3];
                 for y in by * dy..(by + 1) * dy {
-                    let sy = y * mask.h / ih;
+                    let sy = (y as u64 * mh as u64 / u64::from(ih)) as u32;
+                    let row = mask.row(sy);
                     for x in bx * dx..(bx + 1) * dx {
-                        let sx = x * mask.w / iw;
-                        for (c, m) in maxima.iter_mut().enumerate() {
-                            *m = (*m).max(mask.plane(c)[sy * mask.w + sx]);
+                        let sx = (x as u64 * mw as u64 / u64::from(iw)) as usize;
+                        let pixel = &row[sx * channels..(sx + 1) * channels];
+                        if channels == 1 {
+                            maxima[0] = maxima[0].max(pixel[0]);
+                        } else {
+                            for (max, &code) in maxima.iter_mut().zip(pixel) {
+                                *max = (*max).max(code);
+                            }
                         }
                     }
                 }
-                qp.data[by * w + bx] = if maxima == [255, 255, 255] { 6 } else { -3 };
+                qp.data[by * w + bx] = if maxima[..channels].iter().all(|&code| code == 255) {
+                    6
+                } else {
+                    -3
+                };
             }
         }
-        Self::from_qp(&qp)
+        Ok(Self { qp })
     }
 
     /// `encode`'s DPCM: the delta of every position against its prediction.
@@ -358,6 +384,25 @@ impl QualityMap {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn roi_masks_pool_gray_and_rgb_channels_and_ignore_padding() {
+        use zenpixels::{PixelFormat, PixelView};
+
+        let gray = [255, 0, 0, 0, 255, 0, 0, 0, 254];
+        let gray_format = PixelFormat::GRAY8_SRGB;
+        let gray = PixelView::new(&gray, 4, 2, 5, &gray_format).unwrap();
+        let rgb = [
+            255, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 254, 255, 255, 255, 0, 0, 255, 0, 0, 0, 0, 0, 0,
+            255, 255, 0,
+        ];
+        let rgb_format = PixelFormat::RGB8_SRGB;
+        let rgb = PixelView::new(&rgb, 4, 2, 15, &rgb_format).unwrap();
+        for mask in [gray, rgb] {
+            let map = QualityMap::from_roi_mask(mask, 1, 2).unwrap();
+            assert_eq!(map.qp.data, [6, -3]);
+        }
+    }
 
     /// `from_noise` is the `block_qp`-cell checkerboard alternating `qp_min`/`qp_max` on
     /// `(i + j) % 2` — `generate_qp_map_byNoise`.

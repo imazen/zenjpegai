@@ -8,7 +8,7 @@ use whereat::{At, at};
 
 use super::budget::MemoryBudget;
 use super::limits::{Limits, MemoryEstimate};
-use super::output::{Picture, RgbImage, finish_image, finish_par, to_source_format_par};
+use super::output::{finish_image, to_source_format_par};
 use super::reconstruct;
 use super::stats::{Gate, Probe, Tick, record};
 use super::{DecodeStats, Headers, decode_components, read_headers};
@@ -109,7 +109,7 @@ impl Decoder {
         self
     }
 
-    /// A shared byte budget every decode of this decoder draws its [`estimate_memory`] from
+    /// A shared byte budget every decode of this decoder draws its [`Self::estimate_memory`] from
     /// before starting (default: none — decode whenever called). One `MemoryBudget` shared by
     /// several decoders bounds their *combined* heap: a call whose estimate does not fit
     /// waits (FIFO, cancellation-aware) or fails fast, per the budget's policy. See
@@ -196,20 +196,6 @@ impl Decoder {
         read_headers(&cs).map_err(|e| at!(e))
     }
 
-    /// Decode a codestream to interleaved RGB at the stream's bit depth.
-    ///
-    /// Streams coded from a YUV source decode to YUV planes, not RGB: for those this returns
-    /// `Error::Unsupported`; use [`Decoder::decode_picture`].
-    pub fn decode(&self, stream: &[u8]) -> Result<RgbImage, At<Error>> {
-        self.decode_with(stream, &enough::Unstoppable)
-    }
-
-    /// Decode a codestream to whatever it holds: RGB, or YUV planes in the source's chroma
-    /// subsampling (4:4:4, 4:2:2 or 4:2:0), 8 or 10 bits per sample.
-    pub fn decode_picture(&self, stream: &[u8]) -> Result<Picture, At<Error>> {
-        self.decode_inner(stream, self.max_channels, None, &enough::Unstoppable)
-    }
-
     /// Decode to a zenpixels image at the source precision and chroma subsampling.
     ///
     /// RGB is interleaved. YUV uses separate Y, Cb and Cr planes. Eight-bit codes use
@@ -271,45 +257,20 @@ impl Decoder {
         color_context: Option<&zenpixels::ColorSpace>,
         stop: &dyn enough::Stop,
     ) -> Result<zenpixels::ImageBuf, At<Error>> {
-        self.decode_to(
-            stream,
-            max_channels,
-            probe,
-            stop,
-            |parallel, headers, planes| {
-                finish_image(
-                    parallel,
-                    &headers.picture,
-                    &headers.rendering,
-                    planes,
-                    color_context,
-                )
-            },
+        let t_total = Tick::now();
+        let picture = self.reconstruct_picture(stream, max_channels, probe, stop)?;
+        let t = Tick::now();
+        let output = finish_image(
+            self.engine.parallel,
+            &picture.headers.picture,
+            &picture.headers.rendering,
+            picture.planes,
+            color_context,
         )
-    }
-
-    /// [`Decoder::decode_picture`] that also reports how long each pipeline stage took
-    /// (see [`DecodeStats`]). The decode itself is identical either way; the timers add
-    /// under a millisecond.
-    pub fn decode_picture_stats(&self, stream: &[u8]) -> Result<(Picture, DecodeStats), At<Error>> {
-        self.decode_picture_stats_progressive(stream, [None, None])
-    }
-
-    /// [`Decoder::decode_picture_stats`] decoding only the first `max_channels` latent
-    /// channels per component for this call (the reference's `num_decode_chs` progressive
-    /// path; the remaining channels decode as zero residual, so the picture is coarser but
-    /// the entropy stage is cheaper). Unlike [`Decoder::max_channels`], which sets a cap for
-    /// every decode of the decoder, this applies to one call; a component's `None` keeps
-    /// the decoder's own setting (all channels by default).
-    pub fn decode_picture_stats_progressive(
-        &self,
-        stream: &[u8],
-        max_channels: [Option<u16>; 2],
-    ) -> Result<(Picture, DecodeStats), At<Error>> {
-        let channels = self.progressive_channels(max_channels);
-        Self::measure_decode(|probe| {
-            self.decode_inner(stream, channels, Some(probe), &enough::Unstoppable)
-        })
+        .map_err(|e| at!(e))?;
+        record(probe.map(|p| &p.output), t);
+        record(probe.map(|p| &p.total), t_total);
+        Ok(output)
     }
 
     fn progressive_channels(&self, max_channels: [Option<u16>; 2]) -> [Option<u16>; 2] {
@@ -330,59 +291,16 @@ impl Decoder {
         Ok((picture, stats))
     }
 
-    /// [`Decoder::decode_picture`] that also reports the tracked heap the call used
-    /// (see [`MemoryReport`], [`MemoryWatch`] — under concurrent callers the number is the
-    /// process's, an upper bound of this call's). The decode itself is identical.
-    pub fn decode_picture_report(
+    /// Decode a native image and measure tracked heap growth without timing each stage.
+    pub fn decode_image_report(
         &self,
         stream: &[u8],
+        color_context: Option<&zenpixels::ColorSpace>,
         stop: &dyn enough::Stop,
-    ) -> Result<(Picture, MemoryReport), At<Error>> {
+    ) -> Result<(zenpixels::ImageBuf, MemoryReport), At<Error>> {
         let watch = MemoryWatch::new();
-        let picture = self.decode_inner(stream, self.max_channels, None, stop)?;
+        let picture = self.decode_native(stream, self.max_channels, None, color_context, stop)?;
         Ok((picture, watch.report()))
-    }
-
-    /// [`Decoder::decode_with`] that also reports the tracked heap the call used — the
-    /// RGB-only counterpart of [`Decoder::decode_picture_report`].
-    pub fn decode_with_report(
-        &self,
-        stream: &[u8],
-        stop: &dyn enough::Stop,
-    ) -> Result<(RgbImage, MemoryReport), At<Error>> {
-        match self.decode_picture_report(stream, stop)? {
-            (Picture::Rgb(image), report) => Ok((image, report)),
-            (Picture::Yuv(_), _) => Err(at!(Error::Unsupported(
-                "the stream decodes to YUV planes: use decode_picture_report"
-            ))),
-        }
-    }
-
-    /// [`Decoder::decode_picture`] with cooperative cancellation (see [`Decoder::decode_with`]).
-    pub fn decode_picture_with(
-        &self,
-        stream: &[u8],
-        stop: &dyn enough::Stop,
-    ) -> Result<Picture, At<Error>> {
-        self.decode_inner(stream, self.max_channels, None, stop)
-    }
-
-    /// [`Decoder::decode`] with cooperative cancellation.
-    ///
-    /// `stop` is checked per region and channel chunk in the entropy stage, per region, network
-    /// layer and synthesis tile afterwards, and between the output stages; never per sample.
-    /// A stop request surfaces as [`Error::Cancelled`] and leaves the decoder reusable.
-    pub fn decode_with(
-        &self,
-        stream: &[u8],
-        stop: &dyn enough::Stop,
-    ) -> Result<RgbImage, At<Error>> {
-        match self.decode_inner(stream, self.max_channels, None, stop)? {
-            Picture::Rgb(image) => Ok(image),
-            Picture::Yuv(_) => Err(at!(Error::Unsupported(
-                "the stream decodes to YUV planes: use decode_picture"
-            ))),
-        }
     }
 
     /// Free the feature-map buffers kept for reuse between decodes.
@@ -392,40 +310,6 @@ impl Decoder {
     /// the decode time. The pool is also emptied when a `Decoder` is dropped.
     pub fn release_buffers(&self) {
         crate::nn::fast::release_buffers();
-    }
-
-    fn decode_inner(
-        &self,
-        stream: &[u8],
-        max_channels: [Option<u16>; 2],
-        probe: Option<&Probe>,
-        stop: &dyn enough::Stop,
-    ) -> Result<Picture, At<Error>> {
-        self.decode_to(
-            stream,
-            max_channels,
-            probe,
-            stop,
-            |parallel, headers, planes| finish_par(parallel, &headers.picture, planes),
-        )
-    }
-
-    fn decode_to<T>(
-        &self,
-        stream: &[u8],
-        max_channels: [Option<u16>; 2],
-        probe: Option<&Probe>,
-        stop: &dyn enough::Stop,
-        finish: impl FnOnce(bool, &Headers, &reconstruct::Planes) -> crate::error::Result<T>,
-    ) -> Result<T, At<Error>> {
-        let t_total = Tick::now();
-        let picture = self.reconstruct_picture(stream, max_channels, probe, stop)?;
-        let t = Tick::now();
-        let output =
-            finish(self.engine.parallel, &picture.headers, &picture.planes).map_err(|e| at!(e))?;
-        record(probe.map(|p| &p.output), t);
-        record(probe.map(|p| &p.total), t_total);
-        Ok(output)
     }
 
     fn reconstruct_picture(

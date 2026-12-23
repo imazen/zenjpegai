@@ -17,7 +17,7 @@
 //! let budget = MemoryBudget::new(2 << 30);            // 2 GiB across all users
 //! let decoder = Decoder::new(dir).budget(budget.clone());
 //! std::thread::scope(|s| for _ in 0..8 {
-//!     s.spawn(|| decoder.decode(&stream));            // serialised by the budget
+//!     s.spawn(|| decoder.decode_image(&stream));            // serialised by the budget
 //! });
 //! ```
 //!

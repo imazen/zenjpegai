@@ -91,7 +91,6 @@ pub use decoder::DecodeStats;
 #[cfg(feature = "std")]
 pub use decoder::Decoder;
 pub use decoder::limits::{Limits, MemoryEstimate, estimate_memory};
-pub use decoder::output::{Picture, RgbImage, YuvImage};
 #[cfg(feature = "std")]
 pub use decoder::{BudgetGuard, BudgetPolicy, MemoryBudget};
 #[cfg(feature = "std")]
