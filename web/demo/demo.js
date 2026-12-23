@@ -448,7 +448,11 @@ async function decodeVariant(slug, variant, canvas, timing, facts, buttons, acti
     if (card) card.dataset.state = 'done';
     // The canvas now shows this variant — the viewer's `activeVariant` reads it.
     canvas.__variantIdx = buttons.indexOf(active);
-    const t = r.timings;
+    const t = {
+      ...r.timings,
+      ttr: r.timings.ttr + (r.timings.enqueuedAt - t0),
+      prepare: r.timings.enqueuedAt - t1,
+    };
     card.__timings = t; // Playwright reads this
     if (totals.firstImageAt == null) {
       totals.firstImageAt = performance.now();
@@ -466,8 +470,9 @@ async function decodeVariant(slug, variant, canvas, timing, facts, buttons, acti
     // The per-card line: only this image's own costs. `wait` splits into the parts that were
     // this card's fault vs the page's: runtime (wasm/GPU startup), model (bundle download —
     // matches a row in the panel above), queue (behind other decodes).
-    const parts = [`ttr ${ms(performance.now() - t0)}`];
+    const parts = [`ttr ${ms(t.ttr)}`];
     if (t.stream != null) parts.push(`stream ${ms(t.stream)} (${kb(t.streamBytes)})`);
+    if (t.prepare > 0.5) parts.push(`prepare ${ms(t.prepare)}`);
     const waits = [];
     if (t.waitRuntime > 0.5) waits.push(`runtime ${ms(t.waitRuntime)}`);
     if (t.waitModel > 0.5) waits.push(`model ${ms(t.waitModel)}`);
@@ -478,6 +483,7 @@ async function decodeVariant(slug, variant, canvas, timing, facts, buttons, acti
     else if (t.cpu != null) dec += ` (cpu ${ms(t.cpu)} + cpu ${ms(t.cpuSynth)})`;
     parts.push(dec);
     parts.push(`present ${ms(t.present)}`);
+    if (t.workerOverhead > 0.5) parts.push(`worker overhead ${ms(t.workerOverhead)}`);
     parts.push(`${t.variant} · ${t.path}${r.presented === 'gpu' ? '+presented' : ''}`);
     if (quality === 'reduced') parts.push('reduced(y64,uv32)');
     const fell = t.gpuError ? ` · fallback: ${t.gpuError}` : '';

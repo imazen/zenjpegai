@@ -515,7 +515,8 @@ async function decodeOne(msg) {
         width: img.width,
         height: img.height,
         rgba: img.rgba.buffer,
-        timings: timings(t0, t1, t2, 0, img, modelRows, t0 - (msg.tRecv || t0), head),
+        workerElapsed: t2 - msg.tRecv,
+        timings: timings(t0, t1, t2, 0, img, modelRows, t0 - msg.tRecv, head),
       },
       [img.rgba.buffer],
     );
@@ -596,10 +597,10 @@ async function presentOne(msg) {
         png = null; // a canvas whose frame already presented may refuse; the test reads `presented`
       }
     }
-    const tm = timings(t0, t1, t2, presentMs, img, modelRows, t0 - (msg.tRecv || t0), head);
+    const tm = timings(t0, t1, t2, presentMs, img, modelRows, t0 - msg.tRecv, head);
     if (presented === 'gpu') tm.path = 'gpu';
     self.postMessage(
-      { type: 'result', id, width, height, presented, png, timings: tm },
+      { type: 'result', id, width, height, presented, png, workerElapsed: t2 - msg.tRecv, timings: tm },
       png ? [png] : [],
     );
   } catch (err) {

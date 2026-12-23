@@ -2,9 +2,8 @@
 // the per-card ttr breakdown (the image's own costs only), model-bundle provenance rows, and
 // the reduced-quality (progressive maxChannels) toggle semantics.
 //
-// Arithmetic checked here: `ttr ≈ stream + wait + decode + present` (a few ms of postMessage
-// overhead sits outside the split) and `wait == waitQueue + waitRuntime + waitModel`; a card
-// that waited for a model download reports the same ms as that model's row in the panel.
+// The card reconciles the request-to-result time with its measured stream, preparation, wait,
+// decode, presentation and worker overhead. The wait split also reconciles with the model row.
 import { test, expect } from '@playwright/test';
 import { PORTS } from '../playwright.config';
 
@@ -66,14 +65,16 @@ test.describe('demo startup panel + per-card timings', () => {
     const card = await firstDoneCard(page);
     const t = card.t;
     // Required schema fields exist.
-    for (const f of ['ttr', 'stream', 'streamBytes', 'wait', 'waitQueue', 'waitRuntime', 'waitModel', 'decode', 'present', 'path', 'variant', 'tier']) {
+    for (const f of ['ttr', 'stream', 'streamBytes', 'prepare', 'wait', 'waitQueue', 'waitRuntime', 'waitModel', 'decode', 'present', 'workerOverhead', 'path', 'variant', 'tier']) {
       expect(t[f], `timings.${f}`).not.toBeUndefined();
     }
     expect(t.streamBytes).toBeGreaterThan(0);
+    expect(t.prepare).toBeGreaterThanOrEqual(0);
+    expect(t.workerOverhead).toBeGreaterThanOrEqual(0);
     // wait is exactly its three components.
     expect(t.wait).toBeCloseTo(t.waitQueue + t.waitRuntime + t.waitModel, 5);
-    // ttr ≈ stream + wait + decode + present (postMessage transfer sits outside the split).
-    const split = t.stream + t.wait + t.decode + t.present;
+    // Reconcile the observed end-to-end time with every measured interval.
+    const split = t.stream + t.prepare + t.wait + t.decode + t.present + t.workerOverhead;
     expect(Math.abs(t.ttr - split)).toBeLessThan(15);
     // First card waited for its model download: wait.model equals a model row's ms.
     if (t.waitModel > 0.5) {
@@ -85,11 +86,12 @@ test.describe('demo startup panel + per-card timings', () => {
       for (const r of t.modelRows) expect(r.source).toMatch(/network|cache|prefetch/);
     }
     // Card line renders the new labels.
-    expect(card.line).toMatch(/ttr \d+ms/);
+    expect(card.line).toContain(`ttr ${t.ttr.toFixed(0)}ms`);
     expect(card.line).toMatch(/stream \d+ms \([\d.]+ KB\)/);
     expect(card.line).toMatch(/wait \d+ms/);
     expect(card.line).toMatch(/decode \d+ms \(cpu \d+ms \+ cpu \d+ms\)/); // gpu=off -> CPU path
     expect(card.line).toMatch(/present \d+ms/);
+    if (t.workerOverhead > 0.5) expect(card.line).toMatch(/worker overhead \d+ms/);
     expect(card.line).toContain('threads · cpu');
     // CPU-path stage split: cpu (entropy+latent) + cpuSynth (synthesis+output) ≈ decode.
     expect(t.cpu).toBeGreaterThan(0);
@@ -104,6 +106,24 @@ test.describe('demo startup panel + per-card timings', () => {
     expect(totals).toMatch(/first image rendered at \d+ ms \(ttr\)/);
     // The CPU/GPU split bar is visible and labelled.
     expect(await page.textContent('#splitbar')).toMatch(/cpu/);
+  });
+
+  test('dispatch delay is measured outside the decode phases', async ({ page }) => {
+    await page.goto(`http://127.0.0.1:${PORTS.isolated}/decode.html?gpu=off`);
+    await page.evaluate(() => window.__ready);
+    const t = await page.evaluate(async () => {
+      const bytes = await fetch('streams/line-plot_bpp25.jai').then((r) => r.arrayBuffer());
+      const { timings } = await window.__pool.decode(bytes, {
+        onDispatch() {
+          const until = performance.now() + 60;
+          while (performance.now() < until) { /* delay posting to the worker */ }
+        },
+      });
+      return timings;
+    });
+    expect(t.workerOverhead).toBeGreaterThanOrEqual(55);
+    expect(t.present).toBe(0);
+    expect(Math.abs(t.ttr - (t.wait + t.decode + t.present + t.workerOverhead))).toBeLessThan(15);
   });
 
   test('second load reports cache-storage for model bundles', async ({ page }, testInfo) => {
