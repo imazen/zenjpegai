@@ -180,25 +180,29 @@ pub fn estimate_memory(
         hdr.components[0].synthesis_tiling.is_some() && hdr.regions.is_some_and(|r| r.independent);
     let (lat_h, lat_w) = hdr.latent_size(0);
     let padded_sample_area = (SYNTHESIS_DOWNSCALE * SYNTHESIS_DOWNSCALE) as u64;
-    let (largest, total) = picture_synthesis_tiles(hdr, (lat_h as usize, lat_w as usize))
-        .map(|tiles| {
-            tiles.iter().fold((0u64, 0u64), |(largest, total), tile| {
-                let area = if independent_tiles {
-                    tile.latent.width as u64 * tile.latent.height as u64 * padded_sample_area
-                } else {
-                    tile.image.width as u64 * tile.image.height as u64
-                };
-                (largest.max(area), total.saturating_add(area))
-            })
-        })
-        .unwrap_or_else(|_| {
-            let whole = if independent_tiles {
-                u64::from(lat_h) * u64::from(lat_w) * padded_sample_area
+    let (largest, total) = picture_synthesis_tiles(
+        hdr,
+        (h as usize, w as usize),
+        (lat_h as usize, lat_w as usize),
+    )
+    .map(|tiles| {
+        tiles.iter().fold((0u64, 0u64), |(largest, total), tile| {
+            let area = if independent_tiles {
+                tile.latent.width as u64 * tile.latent.height as u64 * padded_sample_area
             } else {
-                w * h
+                tile.image.width as u64 * tile.image.height as u64
             };
-            (whole, whole)
-        });
+            (largest.max(area), total.saturating_add(area))
+        })
+    })
+    .unwrap_or_else(|_| {
+        let whole = if independent_tiles {
+            u64::from(lat_h) * u64::from(lat_w) * padded_sample_area
+        } else {
+            w * h
+        };
+        (whole, whole)
+    });
     let synthesis = if independent_tiles {
         // A tile enters nested Rayon work while its tensors are live. A worker waiting
         // there may start another tile, so the worker count cannot cap live tile jobs.
