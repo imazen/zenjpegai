@@ -24,10 +24,14 @@ const SCALE: [i32; 17] = [
     4, 5, 6, 7, 8, 10, 12, 14, 16, 20, 23, 27, 32, 39, 46, 54, 64,
 ];
 
-/// The decoded map, `[1, H, W]` at latent resolution.
+/// Spatial quality indices at latent resolution, shared by both components.
 #[derive(Clone, Debug)]
 pub struct QualityMap {
+    /// One plane of quantization indices in row-major order, with values in `-8..=8`.
+    #[cfg(feature = "unstable-internals")]
     pub qp: Tensor<i32>,
+    #[cfg(not(feature = "unstable-internals"))]
+    pub(crate) qp: Tensor<i32>,
 }
 
 /// The reference matches `qp == i - 8` for `i in 0..17` and leaves anything else at zero.
@@ -43,16 +47,31 @@ fn lookup(table: &[i32; 17], qp: i32) -> i32 {
 const ZERO_FRACTIONS: [f32; 7] = [0.25, 0.5, 0.70, 0.80, 0.90, 0.95, 0.99];
 
 impl QualityMap {
+    /// Construct a map from row-major indices at latent resolution.
+    ///
+    /// Both dimensions must be positive. `indices` must contain `height * width` entries.
+    /// Values outside `-8..=8` are clamped to that interval.
+    pub fn from_indices(height: usize, width: usize, indices: &[i32]) -> Result<Self> {
+        if height == 0 || width == 0 || height.checked_mul(width) != Some(indices.len()) {
+            return Err(Error::InvalidArgument(
+                "quality map: index count does not match its shape",
+            ));
+        }
+        let mut qp = Tensor::<i32>::zeros(1, height, width)?;
+        for (dst, &index) in qp.data.iter_mut().zip(indices) {
+            *dst = index.clamp(-8, 8);
+        }
+        Ok(Self { qp })
+    }
+
     /// A caller-supplied map, one `qp` per latent position, clamped to the table's `-8..=8`
     /// (`clip_qpmap`).
+    #[cfg_attr(not(feature = "unstable-internals"), doc(hidden))]
     pub fn from_qp(qp: &Tensor<i32>) -> Result<Self> {
         if qp.c != 1 {
             return Err(Error::InvalidArgument("quality map: one plane expected"));
         }
-        let data = qp.data.iter().map(|&v| v.clamp(-8, 8)).collect();
-        Ok(Self {
-            qp: Tensor::from_vec(1, qp.h, qp.w, data)?,
-        })
+        Self::from_indices(qp.h, qp.w, &qp.data)
     }
 
     /// `generate_qp_map` (`qp_map_type = 0`): the adaptive variance map. The source picture is
@@ -62,6 +81,7 @@ impl QualityMap {
     /// - (var > 4*mean)`. Upstream crashes on this path (`img` is an unbound name where the
     /// source tensor belongs); this takes `plane` = the source image in `[0, 2^bit_depth)`.
     /// The map lands on the `align`-cell latent grid — `ceil(h/align) x ceil(w/align)`.
+    #[cfg_attr(not(feature = "unstable-internals"), doc(hidden))]
     pub fn from_variance(plane: &Tensor<f32>, align: usize) -> Result<Self> {
         if plane.c != 1 || align < 4 || plane.h == 0 || plane.w == 0 {
             return Err(Error::InvalidArgument("quality map: variance source"));
@@ -121,8 +141,9 @@ impl QualityMap {
     }
 
     /// `generate_qp_map_byROI` (`qp_map_type = 1`): `-3` on the whole map, `0` inside each ROI
-    /// rectangle `(x, y, wid, hei)` given in latent cells. Upstream reads the rectangles from
-    /// `args_roi_*` config that is never set — it crashes there; the rects come from `rois`.
+    /// rectangle `(x, y, wid, hei)` given in latent cells and clipped to the map.
+    /// Upstream reads the rectangles from `args_roi_*` config that is never set — it
+    /// crashes there; the rects come from `rois`.
     pub fn from_roi_rects(
         rois: &[(usize, usize, usize, usize)],
         h: usize,
@@ -134,8 +155,8 @@ impl QualityMap {
         let mut qp = Tensor::<i32>::zeros(1, h, w)?;
         qp.data.iter_mut().for_each(|v| *v = -3);
         for &(x, y, wid, hei) in rois {
-            for by in y..(y + hei).min(h) {
-                for bx in x..(x + wid).min(w) {
+            for by in y..y.saturating_add(hei).min(h) {
+                for bx in x..x.saturating_add(wid).min(w) {
                     qp.data[by * w + bx] = 0;
                 }
             }
@@ -175,6 +196,7 @@ impl QualityMap {
     /// size with nearest-neighbour interpolation, then max-pooled down to it.
     ///
     /// `mask` is `[3, mh, mw]`, 8-bit RGB.
+    #[cfg_attr(not(feature = "unstable-internals"), doc(hidden))]
     pub fn from_roi_mask(mask: &Tensor<u8>, h: usize, w: usize) -> Result<Self> {
         if mask.c != 3 || h == 0 || w == 0 || mask.h == 0 || mask.w == 0 {
             return Err(Error::InvalidArgument("quality map: bad ROI mask"));
@@ -235,6 +257,7 @@ impl QualityMap {
     }
 
     /// `encode`: the DPCM deltas, coded with one fixed sigma and nothing skipped.
+    #[cfg_attr(not(feature = "unstable-internals"), doc(hidden))]
     pub fn encode(
         &self,
         tables: &AnsTables,
@@ -266,6 +289,7 @@ impl QualityMap {
     /// sigma and nothing skipped; the map is the running prediction plus the delta, predicting
     /// from the left neighbour in the first row, the upper one in the first column, and the
     /// average of both (rounded towards zero) elsewhere.
+    #[cfg_attr(not(feature = "unstable-internals"), doc(hidden))]
     pub fn decode(
         tables: &AnsTables,
         payload: &[u8],
@@ -299,6 +323,7 @@ impl QualityMap {
     }
 
     /// `quantize_scale`: the log-domain offset of every position, added to all channels.
+    #[cfg_attr(not(feature = "unstable-internals"), doc(hidden))]
     pub fn adjust_scale(&self, scale_log: &mut Tensor<i32>) -> Result<()> {
         self.adjust_scale_par(cfg!(feature = "parallel"), scale_log)
     }
@@ -361,6 +386,24 @@ mod tests {
                 assert_eq!(m.qp.data[y * 4 + x], want, "({x}, {y})");
             }
         }
+    }
+
+    #[test]
+    fn roi_rects_clip_large_extents_to_the_map() {
+        let map = QualityMap::from_roi_rects(&[(1, 1, usize::MAX, usize::MAX)], 2, 3).unwrap();
+        assert_eq!(map.qp.data, [-3, -3, -3, -3, 0, 0]);
+    }
+
+    #[test]
+    fn row_major_indices_check_shape_and_clamp_values() {
+        let indices = [i32::MIN, -8, 0, 8, 9, i32::MAX];
+        let map = QualityMap::from_indices(2, 3, &indices).unwrap();
+        assert_eq!((map.qp.h, map.qp.w), (2, 3));
+        assert_eq!(map.qp.data, [-8, -8, 0, 8, 8, 8]);
+        assert!(QualityMap::from_indices(3, 3, &indices).is_err());
+        assert!(QualityMap::from_indices(0, 1, &[]).is_err());
+        assert!(QualityMap::from_indices(1, 0, &[]).is_err());
+        assert!(QualityMap::from_indices(usize::MAX, 2, &indices).is_err());
     }
 
     /// `from_variance` on a flat image produces all zeros (no var passes the threshold), and

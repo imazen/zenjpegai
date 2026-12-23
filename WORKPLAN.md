@@ -14,6 +14,8 @@ construction, and say so in `PORTING.md`.
 - [x] 10-bit BT.2020 PQ and HLG. RDI carries CICP, chroma siting, mastering display and
   content light levels. The RGB adapter accepts matching pixel and job metadata.
   `tests/hdr_ref.rs` gates the emitted bytes, reconstructed samples and external color context.
+- [x] Native quality-map encoding and progressive decode use the existing zenpixels
+  image types and report tracked memory without routing through legacy sample containers.
 
 - [x] **UV-beta search** (`independent_beta_UV = 0`, upstream crashes on `import
   hyperopt`): `EncodeParams::uv_beta_search` + `--uv-beta-search` (`--bpp` only);

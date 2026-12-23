@@ -293,7 +293,8 @@ pub(crate) fn for_each_chunk<T: Send>(
 }
 
 /// Wall-clock breakdown of one [`crate::Decoder`] decode, returned by
-/// [`crate::Decoder::decode_picture_stats`]. Sections measured inside the parallel
+/// [`crate::Decoder::decode_image_stats`] and [`crate::Decoder::decode_picture_stats`].
+/// Sections measured inside the parallel
 /// component chains are task wall times: `entropy_body[0]` and `entropy_body[1]` overlap
 /// each other when the pool is in use, so their sum can exceed the `chains` wall time.
 /// Stages a stream doesn't use (e.g. the quality map) stay at zero.

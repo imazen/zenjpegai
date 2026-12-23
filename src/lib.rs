@@ -105,6 +105,8 @@ pub use mem::MemoryWatch;
 // those two methods would take a type callers could not name.
 #[cfg(feature = "std")]
 pub use nn::fast::Engine;
+#[cfg(feature = "std")]
+pub use tools::qualmap::QualityMap;
 
 /// Image buffers and views accepted and returned by the native image API.
 pub use zenpixels;
