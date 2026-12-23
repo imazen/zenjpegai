@@ -16,10 +16,15 @@
 
 use alloc::vec::Vec;
 
+use zenpixels::{
+    ChromaSiting, ColorSpace, ImageSignalView, ImageView, Orientation, PlaneRole, SignalRange,
+};
+
 use crate::decoder::output::{RgbImage, YuvImage};
 use crate::error::{Error, Result};
 use crate::header::ColourTransform;
 use crate::nn::resize_bilinear;
+use crate::pixels::{code_depth, codes, sample_vec};
 use crate::tensor::Tensor;
 
 /// BT.709 luma weights and the two chroma denominators (`colorspace.py`).
@@ -48,6 +53,101 @@ pub enum SourceImage {
     Rgb(RgbImage),
     /// Planar YUV in the source's subsampling; coded as `colour_transform_idx` 0.
     Yuv(YuvImage),
+}
+
+/// Borrow the input for a complete encode, including rate trials and post-filter searches.
+pub(crate) enum Source<'a> {
+    Legacy(&'a SourceImage),
+    Native(&'a ImageSignalView<'a>),
+}
+
+impl<'a> Source<'a> {
+    pub(crate) fn image_signal(image: ImageView<'a>) -> Result<ImageSignalView<'a>> {
+        if image.group_count() != 0 || image.orientation() != Orientation::Identity {
+            return Err(Error::Unsupported("image groups or pending orientation"));
+        }
+        Ok(image.primary())
+    }
+
+    pub(crate) fn width(&self) -> usize {
+        match self {
+            Self::Legacy(src) => src.width(),
+            Self::Native(signal) => signal.width() as usize,
+        }
+    }
+
+    pub(crate) fn height(&self) -> usize {
+        match self {
+            Self::Legacy(src) => src.height(),
+            Self::Native(signal) => signal.height() as usize,
+        }
+    }
+
+    pub(crate) fn meta(&self, c_ver: Option<u8>, c_hor: Option<u8>) -> Result<SourceMeta> {
+        match self {
+            Self::Legacy(src) => src.meta(c_ver, c_hor),
+            Self::Native(ImageSignalView::Packed(pixels)) => {
+                let depth = crate::pixels::rgb_code_depth(pixels)?;
+                SourceMeta::resolve(1, 1, depth, ColourTransform::Bt709, c_ver, c_hor)
+            }
+            Self::Native(ImageSignalView::Planar(planar)) => {
+                let planes = yuv_planes(planar)?;
+                let [y, cb, cr] = planes.map(|plane| plane.format());
+                let depth = code_depth(y.sample(), y.packing())?;
+                let (horizontal, vertical) = cb.subsampling_divisors();
+                if y.subsampling_divisors() != (1, 1)
+                    || cr.subsampling_divisors() != (horizontal, vertical)
+                    || !matches!((vertical, horizontal), (1, 1) | (1, 2) | (2, 2))
+                    || code_depth(cb.sample(), cb.packing())? != depth
+                    || code_depth(cr.sample(), cr.packing())? != depth
+                {
+                    return Err(Error::Unsupported(
+                        "incompatible Y, Cb and Cr plane formats",
+                    ));
+                }
+                let (x, y) = planar.crop_origin();
+                if x % u32::from(horizontal) != 0 || y % u32::from(vertical) != 0 {
+                    return Err(Error::Unsupported(
+                        "crop origin is not aligned to the chroma grid",
+                    ));
+                }
+                if planar.effective_range() == Some(SignalRange::Narrow)
+                    || planar.matrix_coefficients().is_some()
+                    || planar.chroma_siting() != ChromaSiting::Unknown
+                    || planar
+                        .color()
+                        .is_some_and(|c| !matches!(c, ColorSpace::Untagged { .. }))
+                    || planar
+                        .origin()
+                        .is_some_and(|origin| origin.icc().is_some() || origin.cicp().is_some())
+                    || planar.hdr_ref().is_some()
+                {
+                    return Err(Error::Unsupported("YUV color signaling cannot be encoded"));
+                }
+                SourceMeta::resolve(
+                    vertical,
+                    horizontal,
+                    depth,
+                    ColourTransform::None,
+                    c_ver,
+                    c_hor,
+                )
+            }
+        }
+    }
+}
+
+fn yuv_planes<'a>(planar: &zenpixels::PlanarView<'a>) -> Result<[zenpixels::PlaneView<'a>; 3]> {
+    if planar.planes().len() == 3
+        && let (Some(y), Some(cb), Some(cr)) = (
+            planar.plane_by_role(PlaneRole::Y),
+            planar.plane_by_role(PlaneRole::Cb),
+            planar.plane_by_role(PlaneRole::Cr),
+        )
+    {
+        return Ok([y, cb, cr]);
+    }
+    Err(Error::Unsupported("expected separate Y, Cb and Cr planes"))
 }
 
 /// What the picture header carries about the source and the coded chroma format
@@ -387,7 +487,7 @@ pub(crate) struct SourcePlanes {
 }
 
 /// `EFElinear.compress`'s `org_img_i` — see [`SourcePlanes`].
-pub(crate) fn source_planes(src: &SourceImage, meta: &SourceMeta) -> Result<SourcePlanes> {
+pub(crate) fn source_planes(src: &Source, meta: &SourceMeta) -> Result<SourcePlanes> {
     // The three components in `[0, 255]` (`convert_range_` to [0, 1], `to_YUV_`, then
     // `convert_range_` to the internal range). Chroma starts at the source's subsampling.
     let mut planes = source_planes_01(src, meta)?;
@@ -402,54 +502,107 @@ pub(crate) fn source_planes(src: &SourceImage, meta: &SourceMeta) -> Result<Sour
 /// `eICCI.compress`'s `org_img_i` — the same conversion [`source_planes`] performs, but left
 /// in the filter's internal `[0, 1]` range (its `convert_range_((0., 1.))` is the whole
 /// normalization; scaling through `[0, 255]` first would double-round).
-pub(crate) fn source_planes_01(src: &SourceImage, meta: &SourceMeta) -> Result<SourcePlanes> {
+pub(crate) fn source_planes_01(src: &Source<'_>, meta: &SourceMeta) -> Result<SourcePlanes> {
     let (w, h) = (src.width(), src.height());
-    let max = ((1u32 << meta.bit_depth) - 1) as f32;
-    let planes = match src {
-        SourceImage::Rgb(rgb) => {
-            if rgb.data.len() != w * h * 3 {
+    let len = w
+        .checked_mul(h)
+        .ok_or(Error::InvalidArgument("image size overflow"))?;
+    if !(1..=16).contains(&meta.bit_depth) {
+        return Err(Error::InvalidArgument("bit depth outside 1..=16"));
+    }
+    let mask = ((1u32 << meta.bit_depth) - 1) as u16;
+    let max = f32::from(mask);
+    match src {
+        Source::Legacy(SourceImage::Rgb(rgb)) => {
+            if len.checked_mul(3) != Some(rgb.data.len()) {
                 return Err(Error::InvalidArgument("RGB buffer size does not match"));
             }
-            let (mut yp, mut up, mut vp) = (
-                alloc::vec![0f32; w * h],
-                alloc::vec![0f32; w * h],
-                alloc::vec![0f32; w * h],
-            );
-            for i in 0..w * h {
-                // `to_YUV_`: [0, 1] -> BT.709.
-                let r = rgb.data[3 * i] as f32 / max;
-                let g = rgb.data[3 * i + 1] as f32 / max;
-                let b = rgb.data[3 * i + 2] as f32 / max;
-                let y = KR * r + KG * g + KB * b;
-                yp[i] = y;
-                up[i] = (b - y) / KBY + 0.5;
-                vp[i] = (r - y) / KRY + 0.5;
-            }
-            SourcePlanes {
-                luma: yp,
-                u: up,
-                v: vp,
-                chroma_height: h,
-                chroma_width: w,
-            }
+            rgb_planes(rgb.data.as_chunks::<3>().0.iter().copied(), len, w, h, max)
         }
-        SourceImage::Yuv(yuv) => {
+        Source::Legacy(SourceImage::Yuv(yuv)) => {
             let (cw, ch) = (yuv.chroma_width, yuv.chroma_height);
-            if yuv.y.len() != w * h || yuv.u.len() != cw * ch || yuv.v.len() != cw * ch {
+            let clen = cw
+                .checked_mul(ch)
+                .ok_or(Error::InvalidArgument("chroma size overflow"))?;
+            if yuv.y.len() != len || yuv.u.len() != clen || yuv.v.len() != clen {
                 return Err(Error::InvalidArgument("YUV plane size does not match"));
             }
-            // `read_yuv` keeps the [0, 1] range.
-            let scale = |p: &[u16]| p.iter().map(|&v| v as f32 / max).collect();
-            SourcePlanes {
-                luma: scale(&yuv.y),
-                u: scale(&yuv.u),
-                v: scale(&yuv.v),
+            let scale = |p: &[u16]| scaled_plane(p.iter().copied(), p.len(), max);
+            Ok(SourcePlanes {
+                luma: scale(&yuv.y)?,
+                u: scale(&yuv.u)?,
+                v: scale(&yuv.v)?,
                 chroma_height: ch,
                 chroma_width: cw,
-            }
+            })
         }
-    };
-    Ok(planes)
+        Source::Native(ImageSignalView::Packed(rgb)) => {
+            let storage = rgb.format().layout().sample();
+            rgb_planes(
+                rgb.rows()
+                    .flat_map(|row| crate::pixels::rgb_codes(row, storage, mask)),
+                len,
+                w,
+                h,
+                max,
+            )
+        }
+        Source::Native(ImageSignalView::Planar(planar)) => {
+            let [y, cb, cr] = yuv_planes(planar)?;
+            let (cw, ch) = (cb.width() as usize, cb.height() as usize);
+            let clen = cw
+                .checked_mul(ch)
+                .ok_or(Error::InvalidArgument("chroma size overflow"))?;
+            let scale = |plane: zenpixels::PlaneView<'_>, count| {
+                let storage = plane.format().sample();
+                scaled_plane(
+                    plane.rows().flat_map(|row| codes(row, storage, mask)),
+                    count,
+                    max,
+                )
+            };
+            Ok(SourcePlanes {
+                luma: scale(y, len)?,
+                u: scale(cb, clen)?,
+                v: scale(cr, clen)?,
+                chroma_height: ch,
+                chroma_width: cw,
+            })
+        }
+    }
+}
+
+fn scaled_plane(samples: impl Iterator<Item = u16>, len: usize, max: f32) -> Result<Vec<f32>> {
+    let mut data = sample_vec(len)?;
+    data.extend(samples.map(|sample| f32::from(sample) / max));
+    Ok(data)
+}
+
+fn rgb_planes(
+    samples: impl Iterator<Item = [u16; 3]>,
+    len: usize,
+    width: usize,
+    height: usize,
+    max: f32,
+) -> Result<SourcePlanes> {
+    let mut luma = sample_vec(len)?;
+    let mut u = sample_vec(len)?;
+    let mut v = sample_vec(len)?;
+    for [r, g, b] in samples {
+        // `to_YUV_`: [0, 1] -> BT.709.
+        let (r, g, b) = (f32::from(r) / max, f32::from(g) / max, f32::from(b) / max);
+        let y = KR * r + KG * g + KB * b;
+        luma.push(y);
+        u.push((b - y) / KBY + 0.5);
+        v.push((r - y) / KRY + 0.5);
+    }
+    Ok(SourcePlanes {
+        luma,
+        u,
+        v,
+        chroma_height: height,
+        chroma_width: width,
+    })
 }
 
 /// RGB (4:4:4) or planar YUV (4:4:4 / 4:2:2 / 4:2:0) → the analysis transforms' inputs, with
@@ -460,6 +613,10 @@ pub(crate) fn source_planes_01(src: &SourceImage, meta: &SourceMeta) -> Result<S
 /// four U phases then four V phases at 4:4:4, U and V each repeated four times at 4:2:0, and
 /// each chroma row phase repeated twice at 4:2:2.
 pub fn preprocess(src: &SourceImage, meta: &SourceMeta) -> Result<AnalysisInput> {
+    preprocess_source(&Source::Legacy(src), meta)
+}
+
+pub(crate) fn preprocess_source(src: &Source<'_>, meta: &SourceMeta) -> Result<AnalysisInput> {
     let (w, h) = (src.width(), src.height());
     let SourcePlanes {
         luma: yp,

@@ -7,10 +7,12 @@ mod common;
 use std::sync::Arc;
 
 use common::{ref_root, vector_dir};
-use zencodec::decode::{Decode, DecodeJob, DecoderConfig};
+use zencodec::decode::{ColorAuthority, Decode, DecodeJob, DecoderConfig};
 use zencodec::encode::{EncodeJob, Encoder as _, EncoderConfig as _, Fidelity};
 use zencodec::errors::CategorizedError;
 use zenjpegai::codec::{JpegAiDecoderConfig, JpegAiEncoderConfig};
+use zenjpegai::container::{Codestream, CodestreamWriter, Marker};
+use zenjpegai::header::{Cicp, Clli, RenderingInfo};
 use zenjpegai::model::ModelDir;
 use zenjpegai::nn::fast::Engine;
 use zenjpegai::{EncodeLimits, EncodeParams};
@@ -27,6 +29,7 @@ fn decode_matches_the_plain_api_bit_for_bit() {
     let config = JpegAiDecoderConfig::new(models, Engine::new());
     let job = config.clone().job();
     let info = job.probe(&stream).unwrap();
+    let predicted = job.output_info(&stream).unwrap();
     assert_eq!(
         (info.width, info.height),
         (want.width as u32, want.height as u32)
@@ -39,6 +42,8 @@ fn decode_matches_the_plain_api_bit_for_bit() {
         .decode()
         .unwrap();
     let pixels = output.pixels();
+    assert_eq!(predicted.native_format, zenpixels::PixelFormat::RGB8_SRGB);
+    assert_eq!(pixels.format(), &predicted.native_format);
     assert_eq!(pixels.width() as usize, want.width);
     assert_eq!(pixels.height() as usize, want.height);
 
@@ -54,6 +59,174 @@ fn decode_matches_the_plain_api_bit_for_bit() {
         got.extend_from_slice(row);
     }
     assert_eq!(got, expected);
+}
+
+#[test]
+fn rgb10_output_info_matches_cropped_decode_and_signaled_color() {
+    use zenpixels::{BitPacking, Cicp as PixelCicp, ColorSpace, ContentLightLevel, SampleLayout};
+
+    let encoder = zenjpegai::Encoder::new(ref_root().join("models"));
+    let stream = encoder
+        .encode(
+            zenjpegai::RgbImage {
+                width: 97,
+                height: 65,
+                bit_depth: 10,
+                data: (0..97 * 65 * 3).map(|i| ((i * 97) % 1024) as u16).collect(),
+            },
+            EncodeParams {
+                diff_display: (5, 3),
+                ..EncodeParams::default()
+            },
+        )
+        .unwrap();
+
+    let parsed = Codestream::parse(&stream).unwrap();
+    let mut writer = CodestreamWriter::new();
+    for part in parsed.substreams {
+        if part.marker != Marker::Rdi {
+            writer.substream(part.marker, part.payload).unwrap();
+        }
+    }
+    let tag = Cicp {
+        colour_primaries: 9,
+        transfer_characteristics: 16,
+        matrix_coefficients: 9,
+        full_range: false,
+        chroma420_sample_loc_type: 0,
+    };
+    let rendering = RenderingInfo {
+        cicp: Some(tag),
+        clli: Some(Clli {
+            max_content_light_level: 1000,
+            max_frame_average_light_level: 400,
+        }),
+        ..RenderingInfo::default()
+    };
+    writer
+        .substream(Marker::Rdi, &rendering.write().unwrap())
+        .unwrap();
+    let tagged = writer.finish();
+    let config = JpegAiDecoderConfig::new(models(), Engine::new());
+    let rgb10 = SampleLayout::RGB16
+        .try_with_packing(BitPacking::U10_LSB)
+        .unwrap();
+    let mut decoded = Vec::new();
+    for (data, cicp) in [
+        (stream.as_slice(), None),
+        (tagged.as_slice(), Some(PixelCicp::BT2100_PQ_YCBCR_LIMITED)),
+    ] {
+        let job = config.clone().job();
+        let predicted = job.output_info(data).unwrap();
+        assert_eq!(predicted.native_format.layout(), rgb10);
+        assert_eq!((predicted.width, predicted.height), (92, 62));
+        let probe = job.probe(data).unwrap();
+        assert_eq!((probe.width, probe.height), (97, 65));
+        assert_eq!(probe.source_color.bit_depth, Some(10));
+        assert_eq!(probe.source_color.cicp, cicp);
+        let output = job
+            .decoder(std::borrow::Cow::Borrowed(data), &[])
+            .unwrap()
+            .decode()
+            .unwrap();
+        let pixels = output.pixels();
+        assert_eq!(pixels.format(), &predicted.native_format);
+        assert_eq!(pixels.size(), (92, 62));
+        assert_eq!((output.info().width, output.info().height), (92, 62));
+        assert_eq!(output.info().source_color, probe.source_color);
+        assert_eq!(pixels.origin().and_then(zenpixels::ColorOrigin::cicp), cicp);
+        if cicp.is_some() {
+            assert_eq!(probe.source_color.color_authority, ColorAuthority::Cicp);
+            assert_eq!(
+                pixels.format().color().project_cicp().unwrap(),
+                PixelCicp::new(9, 16, 0, false)
+            );
+            assert_eq!(
+                pixels.hdr_ref().unwrap().content_light_level,
+                Some(ContentLightLevel::new(1000, 400))
+            );
+            assert_eq!(
+                probe.source_color.content_light_level,
+                pixels.hdr_ref().unwrap().content_light_level
+            );
+        } else {
+            assert_eq!(pixels.format().color(), &ColorSpace::SRGB);
+            assert!(JpegAiDecoderConfig::supported_pixel_formats().contains(pixels.format()));
+        }
+        decoded.push(pixels.rows().flatten().copied().collect::<Vec<_>>());
+    }
+    assert_eq!(decoded[0], decoded[1]);
+}
+
+#[test]
+fn yuv_is_probeable_but_rgb_adapter_refuses_it_before_model_load() {
+    use zencodec::errors::{ErrorCategory, ImageError, UnsupportedImageKind};
+
+    let stream =
+        std::fs::read(vector_dir("img30yuv420b10_base_off_bpp050").join("stream.bits")).unwrap();
+    let job = JpegAiDecoderConfig::default().job();
+    assert_eq!(job.probe(&stream).unwrap().source_color.bit_depth, Some(10));
+    let expected = ErrorCategory::Image(ImageError::Unsupported(UnsupportedImageKind::Feature));
+    assert_eq!(job.output_info(&stream).unwrap_err().category(), expected);
+    let err = job
+        .decoder(std::borrow::Cow::Borrowed(&stream), &[])
+        .err()
+        .unwrap();
+    assert_eq!(err.category(), expected);
+}
+
+#[test]
+fn advertised_rgb_encodings_preserve_the_expected_precision() {
+    use zenpixels::{PixelBuf, SampleType};
+
+    let formats = JpegAiEncoderConfig::supported_pixel_formats();
+    let mut precision: Vec<_> = formats
+        .iter()
+        .map(|f| (f.layout().sample().bits(), f.layout().effective_bits()))
+        .collect();
+    precision.sort_unstable();
+    assert_eq!(precision, [(8, 8), (16, 8), (16, 10), (16, 16)]);
+
+    let (width, height) = (64, 64);
+    let encoder = zenjpegai::Encoder::new(ref_root().join("models"));
+    let config = JpegAiEncoderConfig::new(models(), Engine::new());
+    for format in formats {
+        let bit_depth = format.layout().effective_bits();
+        let mask = (1u32 << bit_depth) - 1;
+        let data: Vec<u16> = (0..width * height * 3)
+            .map(|i| ((i * 97) & mask) as u16)
+            .collect();
+        let pixels = if format.layout().sample() == SampleType::U8 {
+            PixelBuf::from_samples(
+                data.iter().map(|&v| v as u8).collect(),
+                width,
+                height,
+                format,
+            )
+        } else {
+            PixelBuf::from_samples(data.clone(), width, height, format)
+        }
+        .unwrap();
+        let expected = encoder
+            .encode(
+                zenjpegai::RgbImage {
+                    width: width as usize,
+                    height: height as usize,
+                    bit_depth,
+                    data,
+                },
+                EncodeParams::default(),
+            )
+            .unwrap();
+        let output = config
+            .clone()
+            .job()
+            .encoder()
+            .unwrap()
+            .encode(pixels.as_view())
+            .unwrap();
+        assert_eq!(output.as_ref(), expected, "{format:?}");
+    }
 }
 
 /// `estimate_decode_resources` should at least be in the right ballpark of the calibrated

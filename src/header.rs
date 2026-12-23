@@ -22,7 +22,7 @@ use crate::bitio::{BitReader, BitWriter};
 use crate::error::{Error, Result};
 
 /// Bit depths selectable by `bit_depth_idc`. The reference decoder only accepts the first two.
-const BIT_DEPTHS: [u8; 5] = [8, 10, 12, 14, 16];
+pub(crate) const BIT_DEPTHS: [u8; 5] = [8, 10, 12, 14, 16];
 /// `img_width_minus64` / `img_height_minus64` are bounded by this value.
 const MAX_DIM_MINUS64: u32 = (1 << 16) - 1;
 /// `MultiToolsEngine(max_models_count=16)`: `model_id` is coded with 4 bits.
@@ -172,6 +172,14 @@ fn ceil_div(a: u32, b: u32) -> u32 {
 }
 
 impl PictureHeader {
+    /// Display width and height after discarding the coded right and bottom borders.
+    pub(crate) fn display_size(&self) -> (u32, u32) {
+        (
+            self.width - u32::from(self.diff_display_width),
+            self.height - u32::from(self.diff_display_height),
+        )
+    }
+
     /// EFE linear's `scale_ver == 2 and scale_hor == 2` (`scale = 3 - c / s`): the coded chroma
     /// planes have the source's chroma resolution in both directions.
     pub fn efe_coded_444(&self) -> bool {

@@ -285,16 +285,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "zenhash"
-version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7bea930ffe448288370027407f7e996a9c478c7101b6b802f7c72bc5761b2902"
-dependencies = [
- "archmage",
- "whereat",
-]
-
-[[package]]
 name = "zenjpegai"
 version = "0.0.1"
 dependencies = [
@@ -326,5 +316,4 @@ checksum = "5f655a3e7017a7ea205a3cf821c94273d81b5297b41c7ebfb7541e29aa800f6e"
 dependencies = [
  "bytemuck",
  "whereat",
- "zenhash",
 ]

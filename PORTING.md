@@ -62,6 +62,12 @@ against reference-produced data passes. "stub" and "partial" mean what they say.
 
 | Fuzzing (`fuzz/`, cargo-fuzz + libFuzzer) | (hardening; no upstream source) | three targets on the decoder's untrusted-input surface: `container_headers` (marker scan, `Codestream::parse`, `Headers`/`header::parse` incl. TON/RDI/UDI, region + thread split helpers), `entropy_stage` (`decode_entropy_stage*` on arbitrary bytes against a fixed synthetic zero-weight `ZJM1` model, with a counting `Stop`), `decode_full` (`Decoder::decode_with` under tight `Limits` — max pixels / dimensions / input bytes / memory — and cancellation, on arbitrary bytes and mutated real streams). Synthetic checkpoints exercise the whole pipeline without committing weights. Dictionary `fuzz/zenjpegai.dict` (markers, model magics, ue/se patterns, real header prefixes), seed corpus `fuzz/seeds/` (47.9 KB: smallest reference streams + truncations), stable replay suite `tests/fuzz_regression.rs` walking `fuzz/regression/*` through the same entry points. `just fuzz`; CI job builds the targets on nightly and runs the replay on stable; corpora/artifacts sync to `/mnt/v/fuzzes/zenjpegai/` via `~/work/zen-workspace/fuzz-sync.sh` | first campaign 2026-09-20: `container_headers` 421 s, 18.7 M execs, peak RSS 738 MB, no crash / timeout / OOM / slow unit; `entropy_stage` and `decode_full` run with the same settings — findings in `CHANGELOG.md` |
 
+The native CPU image API borrows zenpixels rows for encoding and writes decoded RGB or
+Y, Cb and Cr directly at source precision. Encoder signaling is limited to the supported
+source layouts and color descriptors listed on `Encoder::encode_image`. The zencodec
+adapter shares the native RGB path. The padded RGB10 and odd-size planar tests in
+`tests/format_roundtrip.rs` compare codestream bytes and output samples with the existing API.
+
 ## Accuracy of the float path (measured, 560x888 test image 00030, upstream b9e573f, torch 1.10.2 CPU)
 
 | stream | psi max abs | y_hat max abs | planes max abs (0..255) | 8-bit samples differing (of 1,491,840) |
