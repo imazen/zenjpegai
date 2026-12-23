@@ -1044,7 +1044,10 @@ measured numbers in the status table above when you close an item.
   `Encoder::budget`, CLI `--memory-budget`, `JpegAi{Decoder,Encoder}Config::with_budget`.
   `estimate_memory` recalibrated: concurrent-synthesis-tile term + per-model-id cold
   model-load floor (70/84 MiB); `tests/memory_ref.rs` asserts the estimate covers the tracked
-  peak on all 90 accepted reference vectors. wasm: `estimateMemory` / `memoryReport` exports,
+  peak on all accepted reference vectors. For independent regions the estimate uses the
+  decoder's extended, padded tile geometry and charges every parallel tile's workspace plus
+  the buffered outputs. The memory regression exercises 1, 2, 3, 4 and 8 Rayon workers.
+  wasm: `estimateMemory` / `memoryReport` exports,
   per-decode `timings.memory`, `DecoderPool({ maxBytesInFlight })` byte admission (over-cap
   jobs still run alone), demo timing line shows peak/pool/wasm bytes. Docs: README
   "Embedding / resource control". Still missing: GPU-pool bytes are bounded but not in the
