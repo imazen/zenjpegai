@@ -43,6 +43,12 @@ enum Backing<'a> {
     /// A packed `ZJM1` checkpoint ([`packed`]): one storage, the file itself; every tensor is
     /// contiguous and its `storage_offset` (in elements) points into the file.
     Packed(&'a [u8]),
+    /// A lossless `mlz`-compressed `ZJM2` checkpoint ([`packed`]): each tensor's compressed
+    /// extent `(offset, stored_len)` in `file` is decoded on demand.
+    PackedMlz {
+        file: &'a [u8],
+        extents: Vec<(usize, usize)>,
+    },
 }
 
 /// A parsed checkpoint borrowing the file bytes: an upstream PyTorch `.pth` file or a packed
@@ -143,6 +149,16 @@ impl<'a> Checkpoint<'a> {
                 lists: Vec::new(),
             });
         }
+        if file.starts_with(packed::ZJM_MLZ_MAGIC) {
+            let ((tensors, ints), extents) = packed::parse_zjm_mlz(file)?;
+            return Ok(Self {
+                backing: Backing::PackedMlz { file, extents },
+                touched: tensors.iter().map(|_| AtomicBool::new(false)).collect(),
+                tensors,
+                ints,
+                lists: Vec::new(),
+            });
+        }
         #[cfg(feature = "pth")]
         {
             let archive = zip::Archive::parse(file)?;
@@ -233,9 +249,13 @@ impl<'a> Checkpoint<'a> {
 
     /// Contiguous little-endian bytes of a tensor, row-major, plus its shape.
     fn bytes(&self, name: &str, want: DType) -> Result<(Vec<usize>, Vec<u8>)> {
-        let t = self
-            .info(name)
+        let idx = self
+            .tensors
+            .iter()
+            .position(|(n, _)| n == name)
             .ok_or_else(|| model_err(alloc::format!("tensor `{name}` not found")))?;
+        self.touched[idx].store(true, Ordering::Relaxed);
+        let t = &self.tensors[idx].1;
         if t.dtype != want {
             return Err(model_err(alloc::format!(
                 "tensor `{name}` is {:?}, expected {want:?}",
@@ -247,8 +267,19 @@ impl<'a> Checkpoint<'a> {
                 "tensor `{name}`: shape/stride rank mismatch"
             )));
         }
-        // Without the `pth` feature `Backing` has one variant, and clippy asks for a `let`.
-        #[allow(clippy::infallible_destructuring_match)]
+        if let Backing::PackedMlz { file, extents } = &self.backing {
+            let numel = t
+                .shape
+                .iter()
+                .try_fold(1usize, |a, &d| a.checked_mul(d))
+                .ok_or_else(|| model_err("tensor size overflow"))?;
+            let (off, len) = extents[idx];
+            let payload = file
+                .get(off..off + len)
+                .ok_or_else(|| model_err(alloc::format!("tensor `{name}` exceeds its storage")))?;
+            let out = packed::decode_zjm2_tensor(t.dtype, numel, payload)?;
+            return Ok((t.shape.clone(), out));
+        }
         let storage = match &self.backing {
             #[cfg(feature = "pth")]
             Backing::Torch { archive, prefix } => archive
@@ -260,6 +291,7 @@ impl<'a> Checkpoint<'a> {
                     ))
                 })?,
             Backing::Packed(file) => file,
+            Backing::PackedMlz { .. } => unreachable!(),
         };
         let es = t.dtype.size();
         let numel = t

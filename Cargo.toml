@@ -23,16 +23,22 @@ name = "jpegai"
 members = [".", "gpu", "wasm"]
 
 [features]
-default = ["std", "parallel", "avx512", "pth"]
+default = ["std", "parallel", "avx512", "pth", "pack-mlz"]
 # File IO helpers (checkpoint loading from disk) and std::error::Error impls.
-std = ["archmage/std", "magetypes/std"]
+std = ["archmage/std", "magetypes/std", "mlz/std"]
 # Multi-threaded network inference and entropy-thread decoding via rayon.
 parallel = ["std", "dep:rayon"]
 # Tests that need the upstream reference checkout (models, reference vectors). With this
 # feature on, missing data is a hard failure, never a skip. Run through `just test-ref`.
 reference-tests = []
 # AVX-512 kernels (archmage v4 tier).
-avx512 = ["archmage/avx512", "magetypes/avx512"]
+avx512 = ["archmage/avx512", "magetypes/avx512", "mlz/avx512"]
+# `mlz` encoders (`encode-pivco` + `encode-classic` + `encode-ultra`) for writing compressed
+# lossless `ZJM2`/`ZJB3` bundles (`write_zjm_mlz`, `write_bundle_mlz`, `Recorder::pack_mlz`,
+# `pack-models --mlz`). Decoding `ZJM2`/`ZJB3` is always available (`decode-pivco` +
+# `decode-classic` + `ext-transforms`) so browser wasm builds (`wasm/Cargo.toml`,
+# `default-features = false`) stay decode-only.
+pack-mlz = ["mlz/encode-pivco", "mlz/encode-classic", "mlz/encode-ultra"]
 # `nn`, `model`, `tools`, `mans`, `bitio`, `container`, `tensor`, `weights` and `filters` as
 # `pub` instead of `pub(crate)`: not a committed public API (module layout and signatures may
 # still change), but the escape hatch this crate's own CLI/tests/benches and the `gpu`/`wasm`
@@ -44,7 +50,7 @@ unstable-internals = []
 wasm-clock = ["std", "dep:js-sys"]
 # The `zenjpegai` command line tool (PNG output through zenpng). Needs unstable-internals: the
 # CLI reaches nn::fast::{Engine, Tier, set_pool_limit}, model::*, weights::packed::*.
-cli = ["std", "pth", "dep:zenpng", "dep:zencodec", "unstable-internals"]
+cli = ["std", "pth", "pack-mlz", "dep:zenpng", "dep:zencodec", "unstable-internals"]
 # zencodec trait implementations (decode: DecoderConfig / DecodeJob / Decode; encode:
 # EncoderConfig / EncodeJob / Encoder) for dispatch through zencodecs and other
 # zencodec-driven pipelines. Decode is RGB output only, encode RGB input only (src/codec.rs).
@@ -64,6 +70,7 @@ coz = ["dep:coz"]
 bytemuck = { version = "1.25.2", default-features = false, features = ["extern_crate_alloc"] }
 archmage = { version = "0.9.33", default-features = false, features = ["macros"] }
 magetypes = { version = "0.9.33", default-features = false, features = ["w512"] }
+mlz = { git = "https://github.com/imazen/mlz", rev = "d69738a4166881c790f4a5686a7f1f3780935d97", default-features = false, features = ["decode-pivco", "decode-classic", "simd", "ext-transforms"] }
 rayon = { version = "1.12.0", optional = true }
 libm = "0.2.16"
 whereat = { version = "0.1.5", default-features = false }
