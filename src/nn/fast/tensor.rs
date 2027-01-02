@@ -141,57 +141,6 @@ pub fn pool_limit() -> usize {
     0
 }
 
-#[cfg(test)]
-mod allocation_tests {
-    use super::*;
-
-    #[test]
-    fn zeroed_allocation_reports_impossible_layout_without_panicking() {
-        let rows = isize::MAX as usize / (8 * core::mem::size_of::<f32>()) + 1;
-        assert!(matches!(
-            BTensor::zeros(1, rows, 1, 8),
-            Err(Error::LimitExceeded("tensor allocation failed"))
-        ));
-    }
-
-    #[test]
-    fn recycled_padding_and_concatenation_write_all_elements() {
-        for v in [8, 16] {
-            let mut poison = BTensor::zeros(32, 32, 32, v).unwrap();
-            poison.data.fill(f32::NAN);
-            drop(poison);
-            let zeros = BTensor::zeros(32, 32, 32, v).unwrap();
-            assert!(zeros.data.iter().all(|x| x.to_bits() == 0));
-            let mut x = BTensor::zeros(v, 5, 7, v).unwrap();
-            for (i, value) in x.data.iter_mut().enumerate() {
-                *value = if i % 7 == 0 { -0.0 } else { i as f32 - 100.0 };
-            }
-            let padded = x.pad(2, 3, 4, 1).unwrap();
-            for y in 0..padded.h {
-                for col in 0..padded.w {
-                    for lane in 0..v {
-                        let expected = if (2..7).contains(&y) && (3..10).contains(&col) {
-                            x.data[((y - 2) * x.w + col - 3) * v + lane]
-                        } else {
-                            0.0
-                        };
-                        assert_eq!(
-                            padded.data[(y * padded.w + col) * v + lane].to_bits(),
-                            expected.to_bits()
-                        );
-                    }
-                }
-            }
-            let cat = BTensor::cat(&[&x, &x]).unwrap();
-            let expected: Vec<u32> = x.data.iter().chain(&x.data).map(|v| v.to_bits()).collect();
-            assert_eq!(
-                cat.data.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-                expected
-            );
-        }
-    }
-}
-
 #[derive(Debug)]
 pub struct BTensor {
     pub c: usize,
@@ -524,5 +473,56 @@ impl BTensor {
             data,
             charge,
         })
+    }
+}
+
+#[cfg(test)]
+mod allocation_tests {
+    use super::*;
+
+    #[test]
+    fn zeroed_allocation_reports_impossible_layout_without_panicking() {
+        let rows = isize::MAX as usize / (8 * core::mem::size_of::<f32>()) + 1;
+        assert!(matches!(
+            BTensor::zeros(1, rows, 1, 8),
+            Err(Error::LimitExceeded("tensor allocation failed"))
+        ));
+    }
+
+    #[test]
+    fn recycled_padding_and_concatenation_write_all_elements() {
+        for v in [8, 16] {
+            let mut poison = BTensor::zeros(32, 32, 32, v).unwrap();
+            poison.data.fill(f32::NAN);
+            drop(poison);
+            let zeros = BTensor::zeros(32, 32, 32, v).unwrap();
+            assert!(zeros.data.iter().all(|x| x.to_bits() == 0));
+            let mut x = BTensor::zeros(v, 5, 7, v).unwrap();
+            for (i, value) in x.data.iter_mut().enumerate() {
+                *value = if i % 7 == 0 { -0.0 } else { i as f32 - 100.0 };
+            }
+            let padded = x.pad(2, 3, 4, 1).unwrap();
+            for y in 0..padded.h {
+                for col in 0..padded.w {
+                    for lane in 0..v {
+                        let expected = if (2..7).contains(&y) && (3..10).contains(&col) {
+                            x.data[((y - 2) * x.w + col - 3) * v + lane]
+                        } else {
+                            0.0
+                        };
+                        assert_eq!(
+                            padded.data[(y * padded.w + col) * v + lane].to_bits(),
+                            expected.to_bits()
+                        );
+                    }
+                }
+            }
+            let cat = BTensor::cat(&[&x, &x]).unwrap();
+            let expected: Vec<u32> = x.data.iter().chain(&x.data).map(|v| v.to_bits()).collect();
+            assert_eq!(
+                cat.data.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                expected
+            );
+        }
     }
 }

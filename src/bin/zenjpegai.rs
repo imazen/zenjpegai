@@ -146,6 +146,7 @@ struct Args {
     single_thread: bool,
     scalar: bool,
     f16: bool,
+    mlz: bool,
     repeat: usize,
     time: bool,
     stats: bool,
@@ -194,6 +195,7 @@ fn parse_args() -> Result<Args, String> {
         single_thread: false,
         scalar: false,
         f16: false,
+        mlz: false,
         repeat: 1,
         time: false,
         stats: false,
@@ -355,6 +357,7 @@ fn parse_args() -> Result<Args, String> {
             "--single-thread" => a.single_thread = true,
             "--scalar" => a.scalar = true,
             "--f16" => a.f16 = true,
+            "--mlz" => a.mlz = true,
             "--repeat" => {
                 a.repeat = value("--repeat")?
                     .parse()
@@ -440,7 +443,13 @@ fn run() -> Result<(), String> {
                         .map_err(|e| format!("{e:?}"))?;
                 }
             }
-            let bundle = if args.f16 {
+            if args.f16 && args.mlz {
+                return Err("pack-models: --f16 and --mlz are mutually exclusive".into());
+            }
+            let bundle = if args.mlz {
+                rec.pack_mlz(UPSTREAM_NOTICE)
+                    .map_err(|e| format!("{e:?}"))?
+            } else if args.f16 {
                 rec.pack_f16(UPSTREAM_NOTICE)
                     .map_err(|e| format!("{e:?}"))?
             } else {
